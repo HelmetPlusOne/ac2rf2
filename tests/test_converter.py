@@ -1184,6 +1184,45 @@ class Kn5Tests(unittest.TestCase):
         self.assertEqual(capped, finalize_track.venue_dir_name(long_name))
         self.assertNotEqual(capped, finalize_track.venue_dir_name(long_name + "_2"))
 
+    def test_make_aiw_select_pit_cluster_picks_single_area_and_caps_pitspots(self):
+        import math
+        import make_aiw
+
+        # Two separate highway parking lots 1.5 km apart: 70 stalls + 20 stalls.
+        boxes, lane = [], []
+        for i in range(70):
+            x = float(i * 6)
+            boxes.append((x, 0.0, 0.0, 0.0))
+            lane.append((x, 0.0, 7.0, 0.0))
+        for i in range(20):
+            x = 1500.0 + float(i * 6)
+            boxes.append((x, 0.0, 500.0, 0.0))
+            lane.append((x, 0.0, 507.0, 0.0))
+
+        sel_b, sel_l, n_clusters = make_aiw.select_pit_cluster(boxes, lane)
+        self.assertEqual(n_clusters, 2)
+        self.assertEqual(len(sel_b), make_aiw.MAX_PIT_SPOTS)
+        self.assertEqual(len(sel_l), make_aiw.MAX_PIT_SPOTS)
+        # Every stall must come from the largest cluster (x < 500) with smooth steps.
+        self.assertTrue(all(p[0] < 500.0 for p in sel_l))
+        max_step = max(
+            math.hypot(sel_l[i + 1][0] - sel_l[i][0], sel_l[i + 1][2] - sel_l[i][2])
+            for i in range(len(sel_l) - 1)
+        )
+        self.assertLessEqual(max_step, 10.0)
+
+        # Vertically stacked decks at the same XZ stay in separate clusters.
+        deck_b = [(float(i * 6), 0.0, 0.0, 0.0) for i in range(6)] + [
+            (float(i * 6), 12.0, 0.0, 0.0) for i in range(4)
+        ]
+        deck_l = [(float(i * 6), 0.0, 7.0, 0.0) for i in range(6)] + [
+            (float(i * 6), 12.0, 7.0, 0.0) for i in range(4)
+        ]
+        sb, sl, nc = make_aiw.select_pit_cluster(deck_b, deck_l)
+        self.assertEqual(nc, 2)
+        self.assertEqual(len(sl), 6)
+        self.assertTrue(all(p[1] == 0.0 for p in sl))
+
 
 if __name__ == "__main__":
     unittest.main()

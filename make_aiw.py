@@ -814,6 +814,68 @@ GARAGE_OFFSET = 5.0      # from the boxes to the garages
 
 
 PIT_LANE_AHEAD = 7.0     # metres in front of a pit box, where the lane runs
+# Free-roam AC highway tracks (e.g. hw_hiroshima) often scatter 100+ AC_PIT_*
+# dummies across several parking lots kilometres apart. Keep one contiguous pit
+# area and cap pitspots to 60 so pit-lane ordering stays smooth without huge jumps.
+MAX_PIT_SPOTS = 60
+PIT_CLUSTER_GAP = 40.0   # metres: max XZ distance between neighbouring stalls
+PIT_CLUSTER_MAX_DY = 6.0 # metres: keep vertically stacked decks in separate clusters
+
+
+def select_pit_cluster(boxes, lane, max_spots=MAX_PIT_SPOTS,
+                       max_gap=PIT_CLUSTER_GAP, max_dy=PIT_CLUSTER_MAX_DY):
+    """Keep a single contiguous pit area and cap stall count for rF2 AIW.
+
+    Free-roam AC highway tracks (e.g. hw_hiroshima) often scatter 100+ AC_PIT_*
+    dummies across several parking areas kilometres apart. Projecting all of
+    them onto one line creates multi-kilometre pit-lane jumps and oversized
+    [PITS] tables.
+    """
+    n = len(lane)
+    if n == 0:
+        return [], [], 0
+    gap2 = max_gap * max_gap
+    visited = [False] * n
+    clusters = []
+    for i in range(n):
+        if visited[i]:
+            continue
+        comp = []
+        stack = [i]
+        visited[i] = True
+        while stack:
+            u = stack.pop()
+            comp.append(u)
+            ux, uy, uz, _ = lane[u]
+            for v in range(n):
+                if visited[v]:
+                    continue
+                vx, vy, vz, _ = lane[v]
+                if abs(uy - vy) <= max_dy and (ux - vx) ** 2 + (uz - vz) ** 2 <= gap2:
+                    visited[v] = True
+                    stack.append(v)
+        clusters.append(sorted(comp))
+
+    # Pick the largest cluster (tie-break: contains earliest AC_PIT index).
+    clusters.sort(key=lambda c: (-len(c), c[0]))
+    chosen = clusters[0]
+
+    # Walk the chosen cluster as a smooth nearest-neighbour chain from an outer
+    # endpoint so straight, curved, and multi-row parking lots stay contiguous.
+    cx = sum(lane[i][0] for i in chosen) / len(chosen)
+    cz = sum(lane[i][2] for i in chosen) / len(chosen)
+    start_i = max(chosen, key=lambda i: (lane[i][0] - cx) ** 2 + (lane[i][2] - cz) ** 2)
+    ordered = [start_i]
+    rem = set(chosen) - {start_i}
+    while rem and len(ordered) < max_spots:
+        lx, _ly, lz, _ = lane[ordered[-1]]
+        nxt = min(rem, key=lambda i: (lane[i][0] - lx) ** 2 + (lane[i][2] - lz) ** 2)
+        ordered.append(nxt)
+        rem.remove(nxt)
+
+    return ([boxes[i] for i in ordered],
+            [lane[i] for i in ordered],
+            len(clusters))
 
 
 def pitlane_from_ac(pits, wps, ground):
@@ -838,13 +900,13 @@ def pitlane_from_ac(pits, wps, ground):
     if len(lane) < 4:
         return None
 
-    # Order them along the lane rather than by name, then walk the row.
-    ax, az = lane[-1][0] - lane[0][0], lane[-1][2] - lane[0][2]
-    n = math.hypot(ax, az) or 1.0
-    ax, az = ax / n, az / n
-    order = sorted(range(len(lane)), key=lambda i: lane[i][0] * ax + lane[i][2] * az)
-    lane = [lane[i] for i in order]
-    boxes = [boxes[i] for i in order]
+    raw_count = len(lane)
+    boxes, lane, n_clusters = select_pit_cluster(boxes, lane)
+    if len(lane) < 4:
+        return None
+    if n_clusters > 1 or len(lane) < raw_count:
+        print("pit lane clusters: %d -> using largest contiguous pit area (%d of %d stalls)"
+              % (n_clusters, len(lane), raw_count))
 
     # Garages sit behind each box, away from the lane.
     garages = []
@@ -1054,7 +1116,7 @@ def build(track_dir, out_path, layout):
         pit_boxes, pit_garages = pl["boxes"], pl["garages"]
     else:
         print("!! no pit lane could be placed, falling back to AC pit dummies")
-        pit_boxes = [(p[0], p[1], p[2], y) for p, y, _nm in (pits or starts)]
+        pit_boxes = [(p[0], p[1], p[2], y) for p, y, _nm in (pits or starts)][:MAX_PIT_SPOTS]
         pit_garages = pit_boxes
     # Practice starts in the garage. Built behind AC's pit boxes, the garages
     # landed somewhere AC never spawns a car, inside buildings or off a pit
