@@ -8,6 +8,7 @@ Converted tracks are automatically packaged into MAS archives and an `.rfcmp` co
 
 ### TBD
 
+- **CSP `[SHADER_REPLACEMENT_...]` transparency & shader support (`ext_config.ini`)**: Honors unconditional CSP `[SHADER_REPLACEMENT_...]` rules (`SHADER = ksTree` / `ksPerPixelAT*` / `ksPerPixelAlpha`, `BLEND_MODE = ALPHA_TEST` / `ALPHA_BLEND` / `OPAQUE`, `IS_TRANSPARENT`, `CAST_SHADOWS`, and `PROP_... = ksAlphaRef`) plus `material:` tokens in `[MESH_ADJUSTMENT]` `MESHES =`, fixing opaque black-cardboard trees, signs, and decals on CSP tracks whose KN5 materials are left opaque (e.g. `hw_hiroshima`).
 - **AIW single-cluster pit lane selection & `pitspots` cap**: Groups `AC_PIT_*` stalls into contiguous spatial clusters, selects the largest single pit area with smooth nearest-neighbour ordering, and caps `pitspots` to 60 — preventing disjoint multi-kilometre pit-lane jumps and oversized `[PITS]` tables on free-roam AC tracks with 100+ pit dummies scattered across multiple parking lots (e.g. `hw_hiroshima`).
 - **AIW `[GRID]`/`[TELEPORT]` fallback for tracks without `AC_START_*`**: Falls back to `AC_PIT_*`, `AC_HOTLAP_START_*`, or synthesized waypoint spots when an AC track omits `AC_START_*` markers (e.g. point-to-point touge/drift stages), preventing rF2 load/spawn failures from empty grid/teleport sections.
 - **rF2 location folder name length cap**: Caps staged/installed `Locations/<dir>` folder names at 32 characters (with a deterministic hash suffix when longer) so relative `.scn`, `.tdf`, and loading-screen paths stay within gMotor path buffers.

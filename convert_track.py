@@ -566,13 +566,222 @@ def csp_hidden_meshes(track_dir, ac_root, layout_root=None):
             continue
         for tok in b.get("MESHES", "").split(","):
             tok = tok.strip()
-            if tok and not tok.startswith("{") and ":" not in tok:
+            if not tok or tok.startswith("{"):
+                continue
+            if tok.lower().startswith("material:"):
+                sub = tok.split(":", 1)[1].strip()
+                if sub and ":" not in sub:
+                    mat_pats.append(_compile_csp_pattern(sub))
+            elif ":" not in tok:
                 mesh_pats.append(_compile_csp_pattern(tok))
         for tok in b.get("MATERIALS", "").split(","):
             tok = tok.strip()
             if tok and not tok.startswith("{") and ":" not in tok:
                 mat_pats.append(_compile_csp_pattern(tok))
     return mesh_pats, mat_pats
+
+
+def _is_csp_alpha_test_shader(shader_name):
+    """Return True when an AC/CSP shader implies alpha-test cutout."""
+    sl = (shader_name or "").strip().lower()
+    return (
+        sl in ("kstree", "ksgrass", "ksflags")
+        or sl.startswith("kstree_")
+        or "perpixelat" in sl
+        or sl.endswith("_at")
+    )
+
+
+def csp_shader_replacements(track_dir, ac_root, layout_root=None):
+    """Parse unconditional CSP ``[SHADER_REPLACEMENT_...]`` alpha/shader rules.
+
+    Many modded AC tracks (e.g. ``hw_hiroshima``) leave foliage, signs, and
+    decals as opaque ``ksPerPixel`` inside the KN5 and enable transparency at
+    runtime via ``[SHADER_REPLACEMENT_...]`` blocks (``SHADER = ksTree``,
+    ``BLEND_MODE = ALPHA_TEST`` / ``ALPHA_BLEND``, ``IS_TRANSPARENT = 1``,
+    ``CAST_SHADOWS = 0``, ``PROP_... = ksAlphaRef, ...``).
+    """
+    blocks = []
+    cur = None
+    for path in csp_config_paths(track_dir, ac_root, layout_root=layout_root):
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                line = raw.split(";")[0].strip()
+                if not line:
+                    continue
+                if line.startswith("["):
+                    head = line.upper()
+                    cur = {"_props": []} if head.startswith("[SHADER_REPLACEMENT") else None
+                    if cur is not None:
+                        blocks.append(cur)
+                    continue
+                if cur is not None and "=" in line:
+                    k, v = line.split("=", 1)
+                    key = k.strip().upper()
+                    val = v.strip()
+                    if key.startswith("PROP_"):
+                        cur["_props"].append(val)
+                    elif key in ("MESHES", "MATERIALS") and key in cur:
+                        cur[key] = cur[key] + "," + val
+                    else:
+                        cur[key] = val
+
+    off_vals = {"0", "false", "no", "off"}
+    on_vals = {"1", "true", "yes", "on"}
+    rules = []
+    for b in blocks:
+        if b.get("ACTIVE", "1").strip().lower() in off_vals:
+            continue
+        if b.get("CONDITION", "").strip():
+            continue
+
+        shader = (b.get("SHADER") or "").strip() or None
+        bm_raw = (b.get("BLEND_MODE") or "").strip().upper()
+        blend_mode = None
+        if bm_raw in ("ALPHA_TEST", "2"):
+            blend_mode = "alpha_test"
+        elif bm_raw in ("ALPHA_BLEND", "1"):
+            blend_mode = "alpha_blend"
+        elif bm_raw in ("OPAQUE", "0"):
+            blend_mode = "opaque"
+
+        is_trans_raw = (b.get("IS_TRANSPARENT") or "").strip().lower()
+        is_transparent = True if is_trans_raw in on_vals else (
+            False if is_trans_raw in off_vals else None
+        )
+
+        cs_raw = (b.get("CAST_SHADOWS") or "").strip().lower()
+        cast_shadows = True if cs_raw in on_vals else (
+            False if cs_raw in off_vals else None
+        )
+
+        alpha_ref = None
+        for pv in b.get("_props", ()):
+            parts = [x.strip() for x in pv.split(",")]
+            if len(parts) >= 2 and parts[0].lower() == "ksalpharef":
+                try:
+                    alpha_ref = float(parts[1])
+                except ValueError:
+                    pass
+
+        if (shader is None and blend_mode is None and is_transparent is None
+                and cast_shadows is None and alpha_ref is None):
+            continue
+
+        def _parse_targets(raw_str, default_kind):
+            out = []
+            for tok in raw_str.split(","):
+                tok = tok.strip()
+                if not tok or tok.startswith("{"):
+                    continue
+                if ":" in tok:
+                    prefix, rest = tok.split(":", 1)
+                    p = prefix.strip().lower()
+                    rest = rest.strip()
+                    if p in ("material", "mesh", "shader") and rest and ":" not in rest:
+                        out.append((p, _compile_csp_pattern(rest)))
+                else:
+                    out.append((default_kind, _compile_csp_pattern(tok)))
+            return out
+
+        mat_targets = _parse_targets(b.get("MATERIALS", ""), "material")
+        mesh_targets = _parse_targets(b.get("MESHES", ""), "mesh")
+        if not mat_targets and not mesh_targets:
+            continue
+        rules.append({
+            "mat_targets": mat_targets,
+            "mesh_targets": mesh_targets,
+            "shader": shader,
+            "blend_mode": blend_mode,
+            "is_transparent": is_transparent,
+            "cast_shadows": cast_shadows,
+            "alpha_ref": alpha_ref,
+        })
+    return rules
+
+
+def apply_csp_shader_replacements(mat, mesh_name, cast_shadows, rules):
+    """Apply matching CSP ``[SHADER_REPLACEMENT_...]`` rules to a KN5 material.
+
+    Returns ``(effective_mat, effective_cast_shadows, changed)``. Never mutates
+    the input ``mat`` in-place so per-mesh rules cannot leak to other meshes.
+    """
+    eff_shader = mat.shader
+    eff_blend = int(bool(mat.blend))
+    eff_at = int(bool(mat.alpha_tested))
+    eff_aref = mat.props.get("ksAlphaRef")
+    eff_cs = bool(cast_shadows)
+    mat_changed = False
+
+    def _matches(targets):
+        for kind, rx in targets:
+            if kind == "material" and rx.match(mat.name):
+                return True
+            if kind == "mesh" and rx.match(mesh_name):
+                return True
+            if kind == "shader" and rx.match(eff_shader or ""):
+                return True
+        return False
+
+    for rule in rules:
+        if rule["mat_targets"] and not _matches(rule["mat_targets"]):
+            continue
+        if rule["mesh_targets"] and not _matches(rule["mesh_targets"]):
+            continue
+
+        if rule["shader"] is not None:
+            eff_shader = rule["shader"]
+            mat_changed = True
+            if rule["blend_mode"] != "opaque":
+                if _is_csp_alpha_test_shader(eff_shader):
+                    eff_at = 1
+                    eff_blend = 0
+                    if not eff_aref or float(eff_aref) <= 0.0:
+                        eff_aref = 0.5
+                elif eff_shader.lower() == "ksperpixelalpha":
+                    eff_blend = 1
+                    eff_at = 0
+
+        if rule["blend_mode"] == "alpha_test":
+            eff_at = 1
+            eff_blend = 0
+            if not eff_aref or float(eff_aref) <= 0.0:
+                eff_aref = 0.5
+            mat_changed = True
+        elif rule["blend_mode"] == "alpha_blend":
+            eff_blend = 1
+            eff_at = 0
+            mat_changed = True
+        elif rule["blend_mode"] == "opaque":
+            eff_blend = 0
+            eff_at = 0
+            mat_changed = True
+        elif rule["is_transparent"] is not None and not eff_at:
+            eff_blend = 1 if rule["is_transparent"] else 0
+            mat_changed = True
+
+        if rule["alpha_ref"] is not None:
+            eff_aref = rule["alpha_ref"]
+            mat_changed = True
+
+        if rule["cast_shadows"] is not None:
+            eff_cs = rule["cast_shadows"]
+
+    if not mat_changed:
+        return mat, eff_cs, False
+
+    from kn5 import Material
+    cloned = Material()
+    cloned.name = mat.name
+    cloned.shader = eff_shader
+    cloned.blend = eff_blend
+    cloned.alpha_tested = eff_at
+    cloned.depth_mode = mat.depth_mode
+    cloned.props = dict(mat.props)
+    if eff_aref is not None:
+        cloned.props["ksAlphaRef"] = float(eff_aref)
+    cloned.textures = mat.textures
+    return cloned, eff_cs, True
 
 
 def csp_grass_fx(track_dir, ac_root):
@@ -1284,7 +1493,11 @@ def main():
     hidden_mesh_rx, hidden_mat_rx = csp_hidden_meshes(
         track_dir, args.ac_root, layout_root=layout_root
     )
+    shader_rules = csp_shader_replacements(
+        track_dir, args.ac_root, layout_root=layout_root
+    )
     csp_hidden_count = 0
+    csp_shader_count = 0
 
     variants = OrderedDict()
     mesh_rows = []
@@ -1304,6 +1517,13 @@ def main():
                 continue
             ordinal += 1
             mat = k.materials[n.material_id]
+            eff_cast_shadows = bool(n.cast_shadows)
+            if shader_rules:
+                mat, eff_cast_shadows, _sr_changed = apply_csp_shader_replacements(
+                    mat, n.name, eff_cast_shadows, shader_rules
+                )
+                if _sr_changed:
+                    csp_shader_count += 1
             mat_key = materials.key(mat)
             key, physical = surface_for_mesh(n.name, list(surfaces.keys()))
             if physical and key is None:
@@ -1346,7 +1566,7 @@ def main():
                 "render": base_render and not csp_hidden,
                 "alpha_test": bool(mat.alpha_tested),
                 # AC's per-mesh flag; the scene file makes these shadow casters.
-                "cast_shadows": bool(n.cast_shadows),
+                "cast_shadows": eff_cast_shadows,
                 # AC's depth modes: 0 writes depth normally, anything else is a
                 # decal laid onto another surface -- the racing line rubber,
                 # the sand trap borders. Coplanar with what they sit on, so
@@ -1391,6 +1611,8 @@ def main():
 
     if csp_hidden_count:
         print("csp hidden: %d mesh(es) via ext_config.ini [MESH_ADJUSTMENT]" % csp_hidden_count)
+    if csp_shader_count:
+        print("csp shader: %d mesh(es) updated via ext_config.ini [SHADER_REPLACEMENT]" % csp_shader_count)
 
     # How much UV a metre of track covers, per material. A texture only looks
     # sharp if enough of its texels land on each metre, and AC maps some

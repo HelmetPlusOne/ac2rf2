@@ -1223,6 +1223,86 @@ class Kn5Tests(unittest.TestCase):
         self.assertEqual(len(sl), 6)
         self.assertTrue(all(p[1] == 0.0 for p in sl))
 
+    def test_csp_shader_replacements_enable_tree_alpha_test_and_blend(self):
+        import convert_track
+        import kn5
+
+        with tempfile.TemporaryDirectory() as root:
+            ext_dir = os.path.join(root, "extension")
+            os.makedirs(ext_dir)
+            with open(os.path.join(ext_dir, "ext_config.ini"), "w", encoding="utf-8") as f:
+                f.write(
+                    "[SHADER_REPLACEMENT_...]\n"
+                    "MATERIALS = ?TREE?, ?UGLY?\n"
+                    "SHADER = ksTree\n"
+                    "CAST_SHADOWS = 0\n\n"
+                    "[SHADER_REPLACEMENT_...]\n"
+                    "MATERIALS = ?TRANSPARENT?\n"
+                    "BLEND_MODE = ALPHA_BLEND\n"
+                    "IS_TRANSPARENT = 1\n\n"
+                    "[SHADER_REPLACEMENT_...]\n"
+                    "MATERIALS = ?ALPHA_?\n"
+                    "BLEND_MODE = ALPHA_TEST\n"
+                    "PROP_... = ksAlphaRef, 0.35\n\n"
+                    "[SHADER_REPLACEMENT_...]\n"
+                    "MATERIALS = NIGHT_ONLY\n"
+                    "BLEND_MODE = ALPHA_BLEND\n"
+                    "CONDITION = SUN_SMOOTH\n\n"
+                    "[MESH_ADJUSTMENT_0]\n"
+                    "MESHES = hidden_box, material:INVIS_MAT\n"
+                    "IS_RENDERABLE = 0\n"
+                )
+
+            rules = convert_track.csp_shader_replacements(root, os.path.join(root, "no_ac"))
+            self.assertEqual(len(rules), 3)
+
+            def _mat(name):
+                m = kn5.Material()
+                m.name = name
+                m.shader = "ksPerPixel"
+                m.blend = 0
+                m.alpha_tested = 0
+                m.depth_mode = 0
+                m.props = {"ksAlphaRef": 0.0}
+                m.textures = {"txDiffuse": "tex.dds"}
+                return m
+
+            # 1. Tree material -> ksTree implies alpha_tested=1, ksAlphaRef=0.5, cast_shadows=False.
+            m_tree = _mat("TREE_16_0_33_172")
+            eff, cs, changed = convert_track.apply_csp_shader_replacements(m_tree, "T172", True, rules)
+            self.assertTrue(changed)
+            self.assertEqual(eff.shader, "ksTree")
+            self.assertEqual(eff.alpha_tested, 1)
+            self.assertEqual(eff.blend, 0)
+            self.assertAlmostEqual(eff.props["ksAlphaRef"], 0.5)
+            self.assertFalse(cs)
+            self.assertEqual(m_tree.alpha_tested, 0)  # original not mutated
+
+            # 2. TRANSPARENT -> blend=1.
+            m_tr = _mat("TRANSPARENT_16_0_32_215")
+            eff2, _, changed2 = convert_track.apply_csp_shader_replacements(m_tr, "win", True, rules)
+            self.assertTrue(changed2)
+            self.assertEqual(eff2.blend, 1)
+            self.assertEqual(eff2.alpha_tested, 0)
+
+            # 3. ALPHA_ -> alpha_tested=1 with explicit PROP ksAlphaRef=0.35.
+            m_al = _mat("ALPHA_ROADLINE")
+            eff3, _, changed3 = convert_track.apply_csp_shader_replacements(m_al, "lines", True, rules)
+            self.assertTrue(changed3)
+            self.assertEqual(eff3.alpha_tested, 1)
+            self.assertAlmostEqual(eff3.props["ksAlphaRef"], 0.35)
+
+            # 4. Conditional rule ignored.
+            m_ni = _mat("NIGHT_ONLY")
+            eff4, _, changed4 = convert_track.apply_csp_shader_replacements(m_ni, "night", True, rules)
+            self.assertFalse(changed4)
+            self.assertEqual(eff4.blend, 0)
+
+            # 5. material: prefix inside [MESH_ADJUSTMENT] MESHES= is honored.
+            hm_rx, hmat_rx = convert_track.csp_hidden_meshes(root, os.path.join(root, "no_ac"))
+            self.assertTrue(any(r.match("hidden_box") for r in hm_rx))
+            self.assertTrue(any(r.match("INVIS_MAT") for r in hmat_rx))
+
 
 if __name__ == "__main__":
     unittest.main()
