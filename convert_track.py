@@ -581,6 +581,74 @@ def csp_hidden_meshes(track_dir, ac_root, layout_root=None):
     return mesh_pats, mat_pats
 
 
+def csp_animated_move_along_nodes(track_dir, ac_root, layout_root=None):
+    """Return node-name regexes for CSP ``[ANIMATED_...]`` ``MOVE_ALONG`` actors.
+
+    In CSP, ``[ANIMATED_...]`` blocks with ``MOVE_ALONG = <spline_mesh>``
+    teleport ``NODE`` and ``NODES_FOLLOWING`` (trains, trams, ships, balloons)
+    onto the spline path at runtime. Inside the KN5 those actors sit at an
+    arbitrary origin staging pose (e.g. ``hw_hiroshima``'s trains parked at
+    ``Y = 0`` near ``(0, 0, 0)``, poking up through the road in front of the
+    starting grid). In-place animations without ``MOVE_ALONG`` (e.g. rotating
+    fans or tollbooth arms) and the ``MOVE_ALONG`` path mesh itself are left
+    untouched.
+    """
+    blocks = []
+    cur = None
+    for path in csp_config_paths(track_dir, ac_root, layout_root=layout_root):
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                line = raw.split(";")[0].strip()
+                if not line:
+                    continue
+                if line.startswith("["):
+                    head = line.upper()
+                    cur = {} if head.startswith("[ANIMATED") else None
+                    if cur is not None:
+                        blocks.append(cur)
+                    continue
+                if cur is not None and "=" in line:
+                    k, v = line.split("=", 1)
+                    key = k.strip().upper()
+                    val = v.strip()
+                    if key in ("NODE", "NODES_FOLLOWING") and key in cur:
+                        cur[key] = cur[key] + "," + val
+                    else:
+                        cur[key] = val
+
+    off_vals = {"0", "false", "no", "off"}
+    pats = []
+    seen = set()
+    for b in blocks:
+        if b.get("ACTIVE", "1").strip().lower() in off_vals:
+            continue
+        if not (b.get("MOVE_ALONG") or "").strip():
+            continue
+        for key in ("NODE", "NODES_FOLLOWING"):
+            for tok in b.get(key, "").split(","):
+                tok = tok.strip()
+                if not tok or tok.startswith("{") or ":" in tok:
+                    continue
+                low = tok.casefold()
+                if low not in seen:
+                    seen.add(low)
+                    pats.append(_compile_csp_pattern(tok))
+    return pats
+
+
+def _node_or_ancestor_matches(node, regexes):
+    """Return True if ``node`` or any ancestor node name matches ``regexes``."""
+    if not regexes:
+        return False
+    cur = node
+    while cur is not None:
+        name = getattr(cur, "name", "") or ""
+        if any(rx.match(name) for rx in regexes):
+            return True
+        cur = getattr(cur, "parent", None)
+    return False
+
+
 def _is_csp_alpha_test_shader(shader_name):
     """Return True when an AC/CSP shader implies alpha-test cutout."""
     sl = (shader_name or "").strip().lower()
@@ -1493,10 +1561,14 @@ def main():
     hidden_mesh_rx, hidden_mat_rx = csp_hidden_meshes(
         track_dir, args.ac_root, layout_root=layout_root
     )
+    anim_move_rx = csp_animated_move_along_nodes(
+        track_dir, args.ac_root, layout_root=layout_root
+    )
     shader_rules = csp_shader_replacements(
         track_dir, args.ac_root, layout_root=layout_root
     )
     csp_hidden_count = 0
+    csp_anim_hidden_count = 0
     csp_shader_count = 0
 
     variants = OrderedDict()
@@ -1538,9 +1610,12 @@ def main():
                 any(rx.match(n.name) for rx in hidden_mesh_rx)
                 or any(rx.match(mat.name) for rx in hidden_mat_rx)
             )
+            csp_anim_hidden = _node_or_ancestor_matches(n, anim_move_rx)
             base_render = node_is_renderable(n)
             if base_render and csp_hidden:
                 csp_hidden_count += 1
+            elif base_render and csp_anim_hidden:
+                csp_anim_hidden_count += 1
             mesh_rows.append({
                 "mesh": n.name,
                 # Which mesh this is: its file (index into "kn5") and its
@@ -1563,7 +1638,7 @@ def main():
                 "rf2_material": rf2_mat,
                 "tris": n.index_count // 3,
                 "transparent": bool(mat.blend),
-                "render": base_render and not csp_hidden,
+                "render": base_render and not csp_hidden and not csp_anim_hidden,
                 "alpha_test": bool(mat.alpha_tested),
                 # AC's per-mesh flag; the scene file makes these shadow casters.
                 "cast_shadows": eff_cast_shadows,
@@ -1611,6 +1686,9 @@ def main():
 
     if csp_hidden_count:
         print("csp hidden: %d mesh(es) via ext_config.ini [MESH_ADJUSTMENT]" % csp_hidden_count)
+    if csp_anim_hidden_count:
+        print("csp animated: hid %d MOVE_ALONG staged actor mesh(es) via ext_config.ini [ANIMATED]"
+              % csp_anim_hidden_count)
     if csp_shader_count:
         print("csp shader: %d mesh(es) updated via ext_config.ini [SHADER_REPLACEMENT]" % csp_shader_count)
 

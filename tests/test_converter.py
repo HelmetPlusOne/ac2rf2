@@ -1303,6 +1303,48 @@ class Kn5Tests(unittest.TestCase):
             self.assertTrue(any(r.match("hidden_box") for r in hm_rx))
             self.assertTrue(any(r.match("INVIS_MAT") for r in hmat_rx))
 
+    def test_csp_animated_move_along_nodes_hides_staged_actors_only(self):
+        import convert_track
+        import kn5
+
+        with tempfile.TemporaryDirectory() as root:
+            ext_dir = os.path.join(root, "extension")
+            os.makedirs(ext_dir)
+            with open(os.path.join(ext_dir, "ext_config.ini"), "w", encoding="utf-8") as f:
+                f.write(
+                    "[ANIMATED_...]\n"
+                    "NODE = KURESEN_TRAIN_0 ; lead car\n"
+                    "MOVE_ALONG = INVISIBLE_LONG_TRAIN_PATH0\n"
+                    "NODES_FOLLOWING = KURESEN_TRAIN_1, KURESEN_TRAIN_2\n\n"
+                    "[ANIMATED_...]\n"
+                    "NODE = WINDMILL_BLADES\n"
+                    "SPIN = 0, 0, 1\n\n"
+                    "[ANIMATED_...]\n"
+                    "ACTIVE = 0\n"
+                    "NODE = DISABLED_TRAIN\n"
+                    "MOVE_ALONG = SOME_PATH\n"
+                )
+
+            rxs = convert_track.csp_animated_move_along_nodes(root, os.path.join(root, "no_ac"))
+            self.assertEqual(len(rxs), 3)
+
+            parent = kn5.Node()
+            parent.name = "KURESEN_TRAIN_1"
+            child_mesh = kn5.Node()
+            child_mesh.name = "carriage_body_SUB0"
+            child_mesh.parent = parent
+            self.assertTrue(convert_track._node_or_ancestor_matches(child_mesh, rxs))
+
+            lead = kn5.Node()
+            lead.name = "KURESEN_TRAIN_0"
+            self.assertTrue(convert_track._node_or_ancestor_matches(lead, rxs))
+
+            # Path mesh, in-place animated nodes (no MOVE_ALONG), and disabled blocks stay visible.
+            for keep_name in ("INVISIBLE_LONG_TRAIN_PATH0", "WINDMILL_BLADES", "DISABLED_TRAIN", "TOLLBOOTH_LEFT"):
+                nd = kn5.Node()
+                nd.name = keep_name
+                self.assertFalse(convert_track._node_or_ancestor_matches(nd, rxs), keep_name)
+
 
 if __name__ == "__main__":
     unittest.main()
