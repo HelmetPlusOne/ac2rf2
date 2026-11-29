@@ -750,7 +750,7 @@ def main():
         # of 160 that way. Ground is flat AND either a two stage base, which
         # its detail modulates rather than being the final albedo, or on the
         # racing line. A decal is always left alone.
-        flat = bool(row.get("decal")) or (
+        flat = bool(row.get("decal")) or bool(row.get("under_rubber")) or (
             float(row.get("flatness", 0.0)) > 0.5
             and (bool(two) or bool(row.get("track_surface"))))
         lum = albedo.get(name)

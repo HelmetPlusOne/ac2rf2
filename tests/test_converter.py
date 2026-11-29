@@ -1436,6 +1436,177 @@ class Kn5Tests(unittest.TestCase):
         p0, p1, p2 = np.asarray(ov[of[1][0]]), np.asarray(ov[of[1][1]]), np.asarray(ov[of[1][2]])
         self.assertLess(float(np.cross(p1 - p0, p2 - p0)[2]), 0.0)
 
+    def test_csp_shader_replacement_resources_props_and_multilayer_revert(self):
+        import convert_track
+        import kn5
+
+        with tempfile.TemporaryDirectory() as root:
+            track_dir = os.path.join(root, "melbourne_1998")
+            ext_dir = os.path.join(track_dir, "extension")
+            os.makedirs(ext_dir)
+            ext_dds = os.path.join(ext_dir, "extra_mask.dds")
+            with open(ext_dds, "wb") as f:
+                f.write(b"DDS ")
+
+            cfg = os.path.join(ext_dir, "ext_config.ini")
+            with open(cfg, "w", encoding="utf-8") as f:
+                f.write(
+                    "[SHADER_REPLACEMENT_1]\n"
+                    "MESHES = VISROAD?, VISPIT?, VISTARMAC?\n"
+                    "SHADER = ksMultilayer_fresnel_nm\n"
+                    "PROP_0 = ksAmbient, 0.25\n"
+                    "PROP_1 = ksDiffuse, 0.15\n"
+                    "PROP_2 = ksSpecular, 1\n"
+                    "PROP_3 = ksSpecularEXP, 15\n"
+                    "PROP_4 = multR, 0.4\n"
+                    "PROP_5 = multB, 1\n"
+                    "PROP_6 = magicMult, 1\n"
+                    "PROP_7 = fresnelEXP, 2\n"
+                    "PROP_8 = fresnelMaxLevel, 2\n"
+                    "PROP_9 = tarmacSpecularMultiplier, 0.5\n"
+                    "PROP_10 = detailNMMult, 30, 30\n"
+                    "RESOURCE_0 = txMask\n"
+                    "RESOURCE_TEXTURE_0 = ASPH-MASK5.DDS\n"
+                    "RESOURCE_1 = txDetailR\n"
+                    "RESOURCE_TEXTURE_1 = tarmac-detail3b.dds\n"
+                    "RESOURCE_2 = txDetailNM\n"
+                    "RESOURCE_TEXTURE_2 = tarmac-detail3_NM.dds\n"
+                    "RESOURCE_3 = txDetailA\n"
+                    "RESOURCE_TEXTURE_3 = nonexistent.dds\n"
+                    "\n"
+                    "[SHADER_REPLACEMENT_2]\n"
+                    "MATERIALS = MATERIA375_1\n"
+                    "SHADER = ksPerPixelAT\n"
+                    "BLEND_MODE = ALPHA_TEST\n"
+                    "\n"
+                    "[SHADER_REPLACEMENT_3]\n"
+                    "MATERIALS = EXT_ROAD\n"
+                    "SHADER = ksMultilayer_fresnel_nm\n"
+                    "RESOURCE_0 = txMask\n"
+                    "RESOURCE_FILE_0 = extra_mask.dds\n"
+                )
+
+            rules = convert_track.csp_shader_replacements(track_dir, root)
+            self.assertEqual(len(rules), 3)
+
+            known = {
+                "road.dds": "road.dds",
+                "asph-mask5.dds": "asph-mask5.dds",
+                "tarmac-detail3b.dds": "tarmac-detail3b.dds",
+                "tarmac-detail3_nm.dds": "tarmac-detail3_NM.dds",
+            }
+            extra_files = {}
+
+            def _mat(name, shader="ksPerPixel", props=None, textures=None):
+                m = kn5.Material()
+                m.name = name
+                m.shader = shader
+                m.blend = 0
+                m.alpha_tested = 0
+                m.depth_mode = 0
+                m.props = dict(props or {})
+                m.textures = dict(textures or {})
+                return m
+
+            # Plain ksPerPixel road mesh gets upgraded to ksMultilayer_fresnel_nm
+            road = _mat(
+                "ROAD271",
+                props={"ksAmbient": 0.4, "ksDiffuse": 0.5, "ksSpecular": 0.1},
+                textures={"txDiffuse": "road.dds"},
+            )
+
+            eff_road, _, changed = convert_track.apply_csp_shader_replacements(
+                road, "VISROAD_001", True, rules,
+                known_textures=known, extra_files=extra_files,
+            )
+            self.assertTrue(changed)
+            self.assertEqual(eff_road.shader, "ksMultilayer_fresnel_nm")
+            # Case-insensitive KN5 texture binding; missing texture skipped
+            self.assertEqual(eff_road.textures["txMask"], "asph-mask5.dds")
+            self.assertEqual(eff_road.textures["txDetailR"], "tarmac-detail3b.dds")
+            self.assertEqual(eff_road.textures["txDetailNM"], "tarmac-detail3_NM.dds")
+            self.assertNotIn("txDetailA", eff_road.textures)
+            # ksAmbient / ksDiffuse preserved from KN5; specular & multilayer applied
+            self.assertAlmostEqual(eff_road.props["ksAmbient"], 0.4)
+            self.assertAlmostEqual(eff_road.props["ksDiffuse"], 0.5)
+            self.assertAlmostEqual(eff_road.props["ksSpecular"], 1.0)
+            self.assertAlmostEqual(eff_road.props["ksSpecularEXP"], 15.0)
+            self.assertAlmostEqual(eff_road.props["multR"], 0.4)
+            self.assertAlmostEqual(eff_road.props["fresnelMaxLevel"], 2.0)
+            # Original material untouched
+            self.assertEqual(road.shader, "ksPerPixel")
+            self.assertEqual(road.textures, {"txDiffuse": "road.dds"})
+
+            # Later ksPerPixelAT rule clears earlier CSP-injected multilayer slots
+            pit_sign = _mat("MATERIA375_1", textures={"txDiffuse": "road.dds"})
+            eff_sign, _, changed_sign = convert_track.apply_csp_shader_replacements(
+                pit_sign, "VISPIT_003.001", True, rules,
+                known_textures=known, extra_files=extra_files,
+            )
+            self.assertTrue(changed_sign)
+            self.assertEqual(eff_sign.shader, "ksPerPixelAT")
+            self.assertEqual(eff_sign.alpha_tested, 1)
+            self.assertEqual(eff_sign.textures, {"txDiffuse": "road.dds"})
+
+            # RESOURCE_FILE_0 resolves disk file and registers it in extra_files
+            ext_mat = _mat("EXT_ROAD", textures={"txDiffuse": "road.dds"})
+            eff_ext, _, changed_ext = convert_track.apply_csp_shader_replacements(
+                ext_mat, "ROAD_EXT", True, rules,
+                known_textures=known, extra_files=extra_files,
+            )
+            self.assertTrue(changed_ext)
+            self.assertEqual(eff_ext.textures["txMask"], "extra_mask.dds")
+            self.assertEqual(extra_files.get("extra_mask.dds"), ext_dds)
+
+    def test_expand_under_rubber_family_unifies_sibling_road_materials(self):
+        import convert_track
+
+        road_tex = {
+            "txDiffuse": "road.dds",
+            "txMask": "asph-mask5.dds",
+            "txDetailR": "tarmac-detail3b.dds",
+            "txDetailNM": "tarmac-detail3_NM.dds",
+        }
+        grass_tex = {
+            "txDiffuse": "grass.dds",
+            "txMask": "grass-mask.dds",
+            "txDetailR": "grass-detail.dds",
+            "txDetailNM": "grass_NM.dds",
+        }
+        rows = [
+            {"id": "0:0", "ac_material": "ROAD271", "material_key": "ROAD271",
+             "render": True, "decal": False, "needs_blend": False,
+             "track_surface": True, "upward": 1.0, "textures": road_tex},
+            {"id": "0:1", "ac_material": "ROADGRD", "material_key": "ROADGRD",
+             "render": True, "decal": False, "needs_blend": False,
+             "track_surface": True, "upward": 1.0, "textures": road_tex},
+            {"id": "0:2", "ac_material": "ROADLARG", "material_key": "ROADLARG",
+             "render": True, "decal": False, "needs_blend": False,
+             "track_surface": False, "upward": 1.0, "textures": road_tex},
+            {"id": "0:3", "ac_material": "FAR_APRON", "material_key": "FAR_APRON",
+             "render": True, "decal": False, "needs_blend": False,
+             "track_surface": False, "upward": 1.0, "textures": road_tex},
+            {"id": "0:4", "ac_material": "GRASS", "material_key": "GRASS",
+             "render": True, "decal": False, "needs_blend": False,
+             "track_surface": True, "upward": 1.0, "textures": grass_tex},
+            {"id": "0:5", "ac_material": "ROAD_DECAL", "material_key": "ROAD_DECAL",
+             "render": True, "decal": True, "needs_blend": False,
+             "track_surface": True, "upward": 1.0, "textures": road_tex},
+        ]
+        line_pts = [(0.0, 0.0, float(z)) for z in range(0, 100, 5)]
+        world_pts = {
+            "0:0": [(0.0, 0.0, 10.0), (0.0, 0.0, 50.0)],
+            "0:1": [(0.0, 0.0, 20.0)],
+            "0:2": [(2.0, 0.0, 30.0)],      # short start/finish strip on lap
+            "0:3": [(200.0, 0.0, 30.0)],    # far away from lap
+            "0:4": [(5.0, 0.0, 30.0)],
+            "0:5": [(0.0, 0.0, 30.0)],
+        }
+        expanded = convert_track.expand_under_rubber_family(
+            rows, {"ROAD271"}, world_pts, line_pts
+        )
+        self.assertEqual(expanded, {"ROAD271", "ROADGRD", "ROADLARG"})
+
 
 if __name__ == "__main__":
     unittest.main()

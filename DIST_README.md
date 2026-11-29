@@ -6,6 +6,10 @@ Converted tracks are automatically packaged into MAS archives and an `.rfcmp` co
 
 ## Changelog
 
+### TBD
+
+- **CSP `[SHADER_REPLACEMENT_...]` multilayer resources & unified road surfaces**: Applies `RESOURCE_*` / `RESOURCE_TEXTURE_*` / `RESOURCE_FILE_*` texture bindings and specular/multilayer `PROP_*` overrides from `ext_config.ini` (reverting injected multilayer slots if a later rule switches away from multilayer), propagates `under_rubber` across sibling road materials sharing the same multilayer detail signature, and adds UV-scale/flatness fallbacks for short road strips (`<= 20 m`), fixing mismatched main-straight/start-finish road surfaces (e.g. `melbourne_1998`).
+
 ### 29 Nov 2026
 
 - **Coincident same-normal face repair (flickering sign/billboard fix)**: Detects exact coincident same-normal triangles (`<= 2 mm` vertex match, `|dot| >= 0.99`) across non-physical rendered KN5 meshes — flipping unflipped back-face triangles (winding + vertex normals) on front/back sign clone pairs (e.g., the flickering 100 m brake boards on `melbourne_1998` where `obj6347.001` shared unflipped vertices with `obj6347`) and dropping exact same-material duplicate triangles.

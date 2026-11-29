@@ -822,6 +822,63 @@ def surfaces_under_rubber(rows, points, reach=1.5, height=0.3, share=0.08):
     return {m for m, n in votes.items() if n / float(cast) >= share}
 
 
+def _road_detail_signature(row):
+    """Return canonical multilayer road detail signature ``(mask, detailR, detailNM)``."""
+    tex = row.get("textures") or {}
+    mask = (tex.get("txMask") or "").strip().lower()
+    det = (tex.get("txDetailR") or tex.get("txDetail") or "").strip().lower()
+    nm = (tex.get("txDetailNM") or "").strip().lower()
+    if not mask or mask.startswith("null") or not det or det.startswith("null"):
+        return None
+    return (mask, det, nm)
+
+
+def expand_under_rubber_family(rows, under, world_pts, line_pts):
+    """Propagate ``under_rubber`` to sibling road materials sharing the same
+    multilayer detail signature along the lap.
+
+    Tracks that split the circuit across many road materials (e.g. a separate
+    start/finish straight material like ``ROADGRD`` alongside ``ROAD271``,
+    ``ROAD4L``, ``ROAD271A``, ``ROADLARG``) can leave shorter sections below
+    ``surfaces_under_rubber``'s 8% vote threshold even though they are part of
+    the exact same road family. Without propagation those sections receive
+    different detail tiling (2.0 m vs 0.5 m) and no road lift, creating a
+    visible seam on the main straight.
+    """
+    expanded = set(under or ())
+    if not expanded:
+        return expanded
+    road_sigs = set()
+    for r in rows:
+        if r.get("material_key") not in expanded:
+            continue
+        if not r.get("render", True) or r.get("lod_of") or r.get("decal") or r.get("needs_blend"):
+            continue
+        sig = _road_detail_signature(r)
+        if sig is not None:
+            road_sigs.add(sig)
+    if not road_sigs:
+        return expanded
+    for r in rows:
+        mk = r.get("material_key")
+        if mk in expanded:
+            continue
+        if not r.get("render", True) or r.get("lod_of") or r.get("decal") or r.get("needs_blend"):
+            continue
+        if "groove" in (r.get("ac_material") or "").lower():
+            continue
+        if _road_detail_signature(r) not in road_sigs:
+            continue
+        on_track = bool(r.get("track_surface"))
+        if not on_track and line_pts:
+            on_track = lap_share(world_pts.get(r["id"]), line_pts) >= 0.5
+        elif not on_track and not line_pts:
+            on_track = float(r.get("upward", 0.0)) > 0.8
+        if on_track:
+            expanded.add(mk)
+    return expanded
+
+
 def csp_config_paths(track_dir, ac_root, layout_root=None):
     """The CSP config files that exist for this track."""
     track = os.path.basename(os.path.abspath(track_dir).rstrip("\\/"))
@@ -984,18 +1041,59 @@ def _is_csp_alpha_test_shader(shader_name):
     )
 
 
-def csp_shader_replacements(track_dir, ac_root, layout_root=None):
-    """Parse unconditional CSP ``[SHADER_REPLACEMENT_...]`` alpha/shader rules.
+_CSP_TEX_SLOTS = {
+    "txdiffuse": "txDiffuse",
+    "txmask": "txMask",
+    "txdetail": "txDetail",
+    "txdetailr": "txDetailR",
+    "txdetailg": "txDetailG",
+    "txdetailb": "txDetailB",
+    "txdetaila": "txDetailA",
+    "txdetailnm": "txDetailNM",
+    "txnormal": "txNormal",
+    "txmaps": "txMaps",
+}
+_CSP_MULTILAYER_SLOTS = frozenset({
+    "txMask", "txDetailR", "txDetailG", "txDetailB", "txDetailA", "txDetailNM",
+})
+# Scalar material properties accepted from CSP [SHADER_REPLACEMENT_...] PROP_*
+# lines. Deliberately excludes ksAmbient and ksDiffuse: CSP shader replacements
+# often set PBR-tuned diffuse values (e.g. ksDiffuse = 0.15) that assume CSP's
+# own lighting pipeline; diffuse/ambient tuning is handled separately by
+# csp_adjustments() from [MATERIAL_ADJUSTMENT_...] blocks.
+_CSP_SHADER_PROPS = {
+    "magicmult": "magicMult",
+    "ksspecular": "ksSpecular",
+    "ksspecularexp": "ksSpecularEXP",
+    "fresnelc": "fresnelC",
+    "fresnelexp": "fresnelEXP",
+    "fresnelmaxlevel": "fresnelMaxLevel",
+    "tarmacspecularmultiplier": "tarmacSpecularMultiplier",
+    "ksalpharef": "ksAlphaRef",
+    "usedetail": "useDetail",
+    "detailuvmultiplier": "detailUVMultiplier",
+    "multr": "multR",
+    "multg": "multG",
+    "multb": "multB",
+    "multa": "multA",
+}
 
-    Many modded AC tracks (e.g. ``hw_hiroshima``) leave foliage, signs, and
-    decals as opaque ``ksPerPixel`` inside the KN5 and enable transparency at
-    runtime via ``[SHADER_REPLACEMENT_...]`` blocks (``SHADER = ksTree``,
-    ``BLEND_MODE = ALPHA_TEST`` / ``ALPHA_BLEND``, ``IS_TRANSPARENT = 1``,
-    ``CAST_SHADOWS = 0``, ``PROP_... = ksAlphaRef, ...``).
+
+def csp_shader_replacements(track_dir, ac_root, layout_root=None):
+    """Parse unconditional CSP ``[SHADER_REPLACEMENT_...]`` shader, alpha,
+    resource, and material-property rules.
+
+    Many modded AC tracks leave foliage, signs, decals, or road segments as
+    plain ``ksPerPixel`` inside the KN5 and upgrade them at runtime via
+    ``[SHADER_REPLACEMENT_...]`` blocks (``SHADER = ksTree`` /
+    ``ksMultilayer_fresnel_nm``, ``BLEND_MODE = ALPHA_TEST`` / ``ALPHA_BLEND``,
+    ``IS_TRANSPARENT = 1``, ``CAST_SHADOWS = 0``, ``RESOURCE_n`` /
+    ``RESOURCE_TEXTURE_n`` / ``RESOURCE_FILE_n``, and ``PROP_...``).
     """
     blocks = []
     cur = None
     for path in csp_config_paths(track_dir, ac_root, layout_root=layout_root):
+        cfg_dir = os.path.dirname(os.path.abspath(path))
         with open(path, encoding="utf-8", errors="replace") as f:
             for raw in f:
                 line = raw.split(";")[0].strip()
@@ -1003,9 +1101,17 @@ def csp_shader_replacements(track_dir, ac_root, layout_root=None):
                     continue
                 if line.startswith("["):
                     head = line.upper()
-                    cur = {"_props": []} if head.startswith("[SHADER_REPLACEMENT") else None
-                    if cur is not None:
+                    if head.startswith("[SHADER_REPLACEMENT"):
+                        cur = {
+                            "_cfg_dir": cfg_dir,
+                            "_props": [],
+                            "_res_slots": {},
+                            "_res_tex": {},
+                            "_res_file": {},
+                        }
                         blocks.append(cur)
+                    else:
+                        cur = None
                     continue
                 if cur is not None and "=" in line:
                     k, v = line.split("=", 1)
@@ -1013,6 +1119,12 @@ def csp_shader_replacements(track_dir, ac_root, layout_root=None):
                     val = v.strip()
                     if key.startswith("PROP_"):
                         cur["_props"].append(val)
+                    elif key.startswith("RESOURCE_TEXTURE_"):
+                        cur["_res_tex"][key[len("RESOURCE_TEXTURE_"):]] = val
+                    elif key.startswith("RESOURCE_FILE_"):
+                        cur["_res_file"][key[len("RESOURCE_FILE_"):]] = val
+                    elif key.startswith("RESOURCE_"):
+                        cur["_res_slots"][key[len("RESOURCE_"):]] = val
                     elif key in ("MESHES", "MATERIALS") and key in cur:
                         cur[key] = cur[key] + "," + val
                     else:
@@ -1048,16 +1160,48 @@ def csp_shader_replacements(track_dir, ac_root, layout_root=None):
         )
 
         alpha_ref = None
+        props = {}
         for pv in b.get("_props", ()):
             parts = [x.strip() for x in pv.split(",")]
-            if len(parts) >= 2 and parts[0].lower() == "ksalpharef":
-                try:
-                    alpha_ref = float(parts[1])
-                except ValueError:
-                    pass
+            if len(parts) < 2:
+                continue
+            pname = parts[0].lower()
+            canon = _CSP_SHADER_PROPS.get(pname)
+            if canon is None and pname.startswith("mult"):
+                canon = parts[0]
+            if canon is None:
+                continue
+            try:
+                fval = float(parts[1])
+            except ValueError:
+                continue
+            if canon == "ksAlphaRef":
+                alpha_ref = fval
+            else:
+                props[canon] = fval
+
+        resources = {}
+        cfg_dir = b.get("_cfg_dir", "")
+        for rid, raw_slot in b.get("_res_slots", {}).items():
+            slot = _CSP_TEX_SLOTS.get(raw_slot.strip().lower())
+            if not slot:
+                continue
+            rtex = (b.get("_res_tex", {}).get(rid) or "").strip()
+            rfile = (b.get("_res_file", {}).get(rid) or "").strip()
+            if rtex:
+                resources[slot] = ("texture", rtex)
+            elif rfile:
+                cand = os.path.normpath(os.path.join(cfg_dir, rfile))
+                if not os.path.isfile(cand):
+                    alt = os.path.normpath(os.path.join(track_dir, rfile))
+                    if os.path.isfile(alt):
+                        cand = alt
+                if os.path.isfile(cand):
+                    resources[slot] = ("file", cand, os.path.basename(cand))
 
         if (shader is None and blend_mode is None and is_transparent is None
-                and cast_shadows is None and alpha_ref is None):
+                and cast_shadows is None and alpha_ref is None
+                and not props and not resources):
             continue
 
         def _parse_targets(raw_str, default_kind):
@@ -1088,11 +1232,14 @@ def csp_shader_replacements(track_dir, ac_root, layout_root=None):
             "is_transparent": is_transparent,
             "cast_shadows": cast_shadows,
             "alpha_ref": alpha_ref,
+            "props": props,
+            "resources": resources,
         })
     return rules
 
 
-def apply_csp_shader_replacements(mat, mesh_name, cast_shadows, rules):
+def apply_csp_shader_replacements(mat, mesh_name, cast_shadows, rules,
+                                  known_textures=None, extra_files=None):
     """Apply matching CSP ``[SHADER_REPLACEMENT_...]`` rules to a KN5 material.
 
     Returns ``(effective_mat, effective_cast_shadows, changed)``. Never mutates
@@ -1102,8 +1249,11 @@ def apply_csp_shader_replacements(mat, mesh_name, cast_shadows, rules):
     eff_blend = int(bool(mat.blend))
     eff_at = int(bool(mat.alpha_tested))
     eff_aref = mat.props.get("ksAlphaRef")
+    eff_props = dict(mat.props)
+    eff_textures = dict(mat.textures)
     eff_cs = bool(cast_shadows)
     mat_changed = False
+    csp_injected_slots = set()
 
     def _matches(targets):
         for kind, rx in targets:
@@ -1121,9 +1271,24 @@ def apply_csp_shader_replacements(mat, mesh_name, cast_shadows, rules):
         if rule["mesh_targets"] and not _matches(rule["mesh_targets"]):
             continue
 
+        rule_resources = rule.get("resources") or {}
         if rule["shader"] is not None:
+            prev_multi = "multilayer" in (eff_shader or "").lower()
             eff_shader = rule["shader"]
+            new_multi = "multilayer" in eff_shader.lower()
             mat_changed = True
+            if prev_multi and not new_multi:
+                # A later rule (e.g. ksPerPixelAT for a sign inside a VISPIT?
+                # group) switched away from a multilayer shader: revert any
+                # multilayer slots injected by an earlier CSP rule so it does
+                # not enter two-stage/multilayer baking.
+                for slot in list(csp_injected_slots):
+                    if slot in _CSP_MULTILAYER_SLOTS and slot not in rule_resources:
+                        if slot in mat.textures:
+                            eff_textures[slot] = mat.textures[slot]
+                        else:
+                            eff_textures.pop(slot, None)
+                        csp_injected_slots.discard(slot)
             if rule["blend_mode"] != "opaque":
                 if _is_csp_alpha_test_shader(eff_shader):
                     eff_at = 1
@@ -1156,6 +1321,35 @@ def apply_csp_shader_replacements(mat, mesh_name, cast_shadows, rules):
             eff_aref = rule["alpha_ref"]
             mat_changed = True
 
+        for pk, pv in (rule.get("props") or {}).items():
+            eff_props[pk] = pv
+            mat_changed = True
+
+        for slot, spec in rule_resources.items():
+            kind = spec[0]
+            if kind == "texture":
+                tname = spec[1]
+                if known_textures is not None:
+                    canon = known_textures.get(tname.lower())
+                    if not canon:
+                        continue
+                    tname = canon
+                eff_textures[slot] = tname
+                csp_injected_slots.add(slot)
+                mat_changed = True
+            elif kind == "file":
+                abs_path, base_name = spec[1], spec[2]
+                if not os.path.isfile(abs_path):
+                    continue
+                tkey = base_name
+                if known_textures is not None and tkey.lower() in known_textures:
+                    tkey = "csp_" + base_name
+                eff_textures[slot] = tkey
+                csp_injected_slots.add(slot)
+                if extra_files is not None:
+                    extra_files[tkey] = abs_path
+                mat_changed = True
+
         if rule["cast_shadows"] is not None:
             eff_cs = rule["cast_shadows"]
 
@@ -1169,10 +1363,10 @@ def apply_csp_shader_replacements(mat, mesh_name, cast_shadows, rules):
     cloned.blend = eff_blend
     cloned.alpha_tested = eff_at
     cloned.depth_mode = mat.depth_mode
-    cloned.props = dict(mat.props)
+    cloned.props = eff_props
     if eff_aref is not None:
         cloned.props["ksAlphaRef"] = float(eff_aref)
-    cloned.textures = mat.textures
+    cloned.textures = eff_textures
     return cloned, eff_cs, True
 
 
@@ -1881,7 +2075,8 @@ def main():
 
 
     alpha = texture_alpha_stats(kn5_paths)
-    tex_names = texture_filenames(sorted(alpha))
+    known_textures = {k.lower(): k for k in alpha}
+    csp_extra_files = {}
     hidden_mesh_rx, hidden_mat_rx = csp_hidden_meshes(
         track_dir, args.ac_root, layout_root=layout_root
     )
@@ -1916,7 +2111,9 @@ def main():
             eff_cast_shadows = bool(n.cast_shadows)
             if shader_rules:
                 mat, eff_cast_shadows, _sr_changed = apply_csp_shader_replacements(
-                    mat, n.name, eff_cast_shadows, shader_rules
+                    mat, n.name, eff_cast_shadows, shader_rules,
+                    known_textures=known_textures,
+                    extra_files=csp_extra_files,
                 )
                 if _sr_changed:
                     csp_shader_count += 1
@@ -2016,13 +2213,17 @@ def main():
     if csp_shader_count:
         print("csp shader: %d mesh(es) updated via ext_config.ini [SHADER_REPLACEMENT]" % csp_shader_count)
 
+    tex_names = texture_filenames(sorted(set(alpha) | set(csp_extra_files)))
+
     # How much UV a metre of track covers, per material. A texture only looks
     # sharp if enough of its texels land on each metre, and AC maps some
     # surfaces with one copy stretched over the whole circuit.
     import statistics as _stats
     spans = defaultdict(list)
     per_axis = defaultdict(list)
+    small_per_axis = defaultdict(list)
     flatness = defaultdict(list)
+    small_flatness = defaultdict(list)
     near = defaultdict(list)
     line_pts = racing_line(layout_root)
     # Sampled in world space so the coplanar test below can tell a second copy
@@ -2054,9 +2255,11 @@ def main():
             if not n.uvs or not n.verts:
                 continue
             us = [u for u, _v in n.uvs]
+            vs_uv = [v for _u, v in n.uvs]
             xs = [p2[0] for p2 in n.verts]
             zs = [p2[2] for p2 in n.verts]
             du = max(us) - min(us)
+            dv = max(vs_uv) - min(vs_uv)
             span = ((max(xs) - min(xs)) ** 2 + (max(zs) - min(zs)) ** 2) ** 0.5
             if span > 20 and du > 0.05:
                 # By the AC name, across its definitions (see Materials).
@@ -2083,13 +2286,21 @@ def main():
                         if d2 < 25.0 ** 2:
                             close += 1
                     near[name].append(float(close) / total if total else 0.0)
+            elif span > 1.0 and max(du, dv) > 0.05:
+                # Fallback UV scale and flatness for short road strips (e.g.
+                # start/finish or sector lines <= 20 m) that have no larger
+                # mesh of the same material.
+                name = row["ac_material"]
+                small_per_axis[name].extend(uv_metres(n))
+                small_flatness[name].append(upward_fraction(n))
     uv_per_m = {name: _stats.median(v) for name, v in spans.items() if v}
     # Metres per UV unit along each axis separately. A road is mapped with one
     # unit running the length of the straight and a fraction of a unit across
     # it, so a single figure tiles a detail texture fourteen times too coarsely
     # one way and too finely the other. Both axes, or the grain is smeared.
     axis_m = {}
-    for name, pairs in per_axis.items():
+    for name in set(per_axis) | set(small_per_axis):
+        pairs = per_axis.get(name) or small_per_axis.get(name)
         if not pairs:
             continue
         axis_m[name] = (_stats.median([u for u, _v in pairs]),
@@ -2118,7 +2329,7 @@ def main():
         # tell a flat surface from an upright one: flat ground keeps rF2's
         # plain 1.0, while a wall, a grandstand or a tree trunk has its
         # reflectance aimed at rF2's albedo band.
-        _f = flatness.get(m["ac_material"])
+        _f = flatness.get(m["ac_material"]) or small_flatness.get(m["ac_material"])
         m["flatness"] = round(_stats.median(_f), 3) if _f else 0.0
         m["track_surface"] = bool(near_line.get(m["ac_material"], False))
 
@@ -2176,6 +2387,7 @@ def main():
     fix_coincident_triangles(mesh_rows, world_tris, line_pts=line_pts)
     world_tris.clear()
     under = surfaces_under_rubber(mesh_rows, world_pts)
+    under = expand_under_rubber_family(mesh_rows, under, world_pts, line_pts)
     for m in mesh_rows:
         m["under_rubber"] = m["material_key"] in under
     if under:
@@ -2288,6 +2500,15 @@ def main():
         if n:
             print("   took %d textures from the track's texture folder over the "
                   "placeholders inside the kn5" % n)
+        if csp_extra_files:
+            copied = 0
+            for key_name, src_path in csp_extra_files.items():
+                if os.path.isfile(src_path):
+                    dst_path = os.path.join(tex_dir, tex_names.get(key_name, key_name))
+                    shutil.copyfile(src_path, dst_path)
+                    copied += 1
+            if copied:
+                print("   copied %d CSP external texture(s) from ext_config.ini" % copied)
 
     print("\nwrote -> %s" % out_dir)
     for f in sorted(os.listdir(out_dir)):
