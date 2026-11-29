@@ -1345,6 +1345,97 @@ class Kn5Tests(unittest.TestCase):
                 nd.name = keep_name
                 self.assertFalse(convert_track._node_or_ancestor_matches(nd, rxs), keep_name)
 
+    def test_fix_coincident_triangles_flips_backface_clone_and_drops_same_mat_dups(self):
+        import numpy as np
+        import convert_track
+        import kn5
+
+        def _make_node(name, verts, faces):
+            nd = kn5.Node()
+            nd.type = 2
+            nd.name = name
+            nd.active = 1
+            nd.renderable = 1
+            nd.verts = [tuple(v) for v in verts]
+            nd.indices = [vi for f in faces for vi in f]
+            nd.index_count = len(nd.indices)
+            nd.uvs = [(0.0, 0.0)] * len(verts)
+            nd.normals = [(0.0, 0.0, -1.0)] * len(verts)
+            return nd
+
+        # Two sign boards along +Z straight: driving direction is (0, 0, +1),
+        # so oncoming-facing normals point toward (0, 0, -1).
+        # Board 0 (z=10): properly flipped in clone; Board 1 (z=20): accidentally unflipped.
+        v_front = [
+            (0.0, 0.0, 10.0), (1.0, 0.0, 10.0), (1.0, 1.0, 10.0), (0.0, 1.0, 10.0),
+            (0.0, 0.0, 20.0), (1.0, 0.0, 20.0), (1.0, 1.0, 20.0), (0.0, 1.0, 20.0),
+        ]
+        # cross((1,0,0), (1,1,0)) = (0,0,+1); reverse to get normal (0,0,-1) facing oncoming car
+        f_front = [(0, 2, 1), (0, 3, 2), (4, 6, 5), (4, 7, 6)]
+        # Clone has board 0 flipped (0,1,2),(0,2,3) -> (0,0,+1), board 1 unflipped (4,6,5),(4,7,6) -> (0,0,-1)
+        f_back = [(0, 1, 2), (0, 2, 3), (4, 6, 5), (4, 7, 6)]
+
+        # Same-material duplicate quad at z=30 (non-physical copy over physical surface)
+        v_dup = [(0.0, 0.0, 30.0), (2.0, 0.0, 30.0), (2.0, 0.0, 32.0), (0.0, 0.0, 32.0)]
+        f_dup = [(0, 1, 2), (0, 2, 3)]
+
+        # Different-material non-clone road overlay at z=40 (opp=0, not a clone -> untouched)
+        v_ov = [(0.0, 0.0, 40.0), (2.0, 0.0, 40.0), (2.0, 0.0, 42.0), (0.0, 0.0, 42.0)]
+        f_ov = [(0, 1, 2), (0, 2, 3)]
+
+        nodes = [
+            _make_node("obj6347", v_front, f_front),
+            _make_node("obj6347.001", v_front, f_back),
+            _make_node("1ROAD_MAIN", v_dup, f_dup),
+            _make_node("road_dup", v_dup, f_dup),
+            _make_node("VISROAD_007", v_ov, f_ov),
+            _make_node("VISROAD_sector2", v_ov, f_ov),
+        ]
+        rows = [
+            {"id": "0:0", "mesh": "obj6347", "material_key": "MAT_100", "physical": False, "render": True, "tris": 4},
+            {"id": "0:1", "mesh": "obj6347.001", "material_key": "MAT_FOST", "physical": False, "render": True, "tris": 4},
+            {"id": "0:2", "mesh": "1ROAD_MAIN", "material_key": "ASPHALT", "physical": True, "render": True, "tris": 2},
+            {"id": "0:3", "mesh": "road_dup", "material_key": "ASPHALT", "physical": False, "render": True, "tris": 2},
+            {"id": "0:4", "mesh": "VISROAD_007", "material_key": "ROAD4L", "physical": False, "render": True, "tris": 2},
+            {"id": "0:5", "mesh": "VISROAD_sector2", "material_key": "ROADSECTOR2", "physical": False, "render": True, "tris": 2},
+        ]
+        world_tris = {
+            rows[i]["id"]: convert_track.extract_world_triangles(nodes[i])
+            for i in range(len(nodes))
+        }
+        line_pts = [(0.0, 0.0, float(z)) for z in range(0, 60, 5)]
+
+        flipped, dropped = convert_track.fix_coincident_triangles(rows, world_tris, line_pts=line_pts)
+        self.assertEqual(flipped, 2)
+        self.assertEqual(dropped, 2)
+        self.assertNotIn("flip_faces", rows[0])
+        self.assertEqual(rows[1].get("flip_faces"), [2, 3])
+        self.assertNotIn("drop_faces", rows[2])  # physical mesh untouched
+        self.assertEqual(rows[3].get("drop_faces"), [0, 1])
+        self.assertFalse(rows[3]["render"])  # all faces dropped -> hidden
+        self.assertNotIn("flip_faces", rows[4])
+        self.assertNotIn("flip_faces", rows[5])
+
+        # apply_face_repairs lives in mesh_coarsen (bundled into dist/blender/blender_scripts)
+        import mesh_coarsen
+        verts = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 1.0, 0.0), (0.0, 1.0, 0.0)]
+        uvs = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+        faces = [(0, 1, 2), (0, 2, 3)]
+        norms = [(0.0, 0.0, 1.0)] * 4
+        ov, ou, of, on = mesh_coarsen.apply_face_repairs(
+            verts, uvs, faces, norms, flip_faces=[1])
+        self.assertEqual(of[0], (0, 1, 2))
+        # Face 1 flipped; shared vertices 0 and 2 cloned so face 0 keeps +Z normal
+        self.assertEqual(len(of), 2)
+        self.assertGreater(len(ov), 4)
+        for vi in of[0]:
+            self.assertEqual(on[vi], (0.0, 0.0, 1.0))
+        for vi in of[1]:
+            self.assertEqual(on[vi], (0.0, 0.0, -1.0))
+        # Verify geometric normal of flipped face 1 points -Z
+        p0, p1, p2 = np.asarray(ov[of[1][0]]), np.asarray(ov[of[1][1]]), np.asarray(ov[of[1][2]])
+        self.assertLess(float(np.cross(p1 - p0, p2 - p0)[2]), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

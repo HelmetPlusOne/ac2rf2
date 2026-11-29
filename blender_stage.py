@@ -981,51 +981,63 @@ def main():
                     continue
 
             matrix = AC_TO_RF2 @ world_matrix(node)
-            if coarsening > 0.0:
+            has_repairs = bool(row.get("drop_faces") or row.get("flip_faces"))
+            if has_repairs or coarsening > 0.0:
+                idx = node.indices
                 ntri = node.index_count // 3
-                bb_role = mesh_coarsen.classify_billboard_role(row, ntris=ntri)
-                bb_keep = mesh_coarsen.billboard_keep_ratio(coarsening, bb_role)
-                role = mesh_coarsen.classify_mesh_role(row, ntris=ntri)
-                ratio = mesh_coarsen.coarsen_ratio(coarsening, role)
-                if bb_keep < 1.0 or ratio < 1.0:
-                    idx = node.indices
-                    raw_verts = [tuple(v) for v in node.verts]
-                    raw_faces = [
-                        (idx[t * 3], idx[t * 3 + 1], idx[t * 3 + 2])
-                        for t in range(ntri)
-                    ]
-                    raw_n = (
-                        node.normals
-                        if node.normals and len(node.normals) == len(raw_verts)
-                        else None
+                raw_verts = [tuple(v) for v in node.verts]
+                raw_faces = [
+                    (idx[t * 3], idx[t * 3 + 1], idx[t * 3 + 2])
+                    for t in range(ntri)
+                ]
+                raw_n = (
+                    node.normals
+                    if node.normals and len(node.normals) == len(raw_verts)
+                    else None
+                )
+                raw_uvs = node.uvs
+                if has_repairs:
+                    raw_verts, raw_uvs, raw_faces, raw_n = mesh_coarsen.apply_face_repairs(
+                        raw_verts, raw_uvs, raw_faces, raw_n,
+                        drop_faces=row.get("drop_faces"),
+                        flip_faces=row.get("flip_faces"),
                     )
-                    c_verts, c_uvs, c_faces, c_norms = (
-                        raw_verts, node.uvs, raw_faces, raw_n
-                    )
-                    if bb_keep < 1.0:
-                        _min_k, max_comp_tris = mesh_coarsen.BILLBOARD_ROLES[bb_role]
-                        c_verts, c_uvs, c_faces, c_norms = (
-                            mesh_coarsen.thin_billboard_cards(
-                                raw_verts, node.uvs, raw_faces, raw_n,
-                                bb_keep, max_comp_tris=max_comp_tris,
+                    ntri = len(raw_faces)
+                    if not raw_faces:
+                        done += 1
+                        continue
+                c_verts, c_uvs, c_faces, c_norms = raw_verts, raw_uvs, raw_faces, raw_n
+                coarsened = False
+                if coarsening > 0.0:
+                    bb_role = mesh_coarsen.classify_billboard_role(row, ntris=ntri)
+                    bb_keep = mesh_coarsen.billboard_keep_ratio(coarsening, bb_role)
+                    role = mesh_coarsen.classify_mesh_role(row, ntris=ntri)
+                    ratio = mesh_coarsen.coarsen_ratio(coarsening, role)
+                    if bb_keep < 1.0 or ratio < 1.0:
+                        if bb_keep < 1.0:
+                            _min_k, max_comp_tris = mesh_coarsen.BILLBOARD_ROLES[bb_role]
+                            c_verts, c_uvs, c_faces, c_norms = (
+                                mesh_coarsen.thin_billboard_cards(
+                                    raw_verts, raw_uvs, raw_faces, raw_n,
+                                    bb_keep, max_comp_tris=max_comp_tris,
+                                )
                             )
-                        )
-                    if len(c_faces) == ntri and ratio < 1.0:
-                        is_visual = bool(row.get("render", True))
-                        c_verts, c_uvs, c_faces, c_norms = (
-                            mesh_coarsen.coarsen_geometry(
-                                raw_verts, node.uvs, raw_faces, raw_n, ratio,
-                                preserve_uvs=is_visual,
-                                preserve_normals=is_visual,
+                        if len(c_faces) == ntri and ratio < 1.0:
+                            is_visual = bool(row.get("render", True))
+                            c_verts, c_uvs, c_faces, c_norms = (
+                                mesh_coarsen.coarsen_geometry(
+                                    raw_verts, raw_uvs, raw_faces, raw_n, ratio,
+                                    preserve_uvs=is_visual,
+                                    preserve_normals=is_visual,
+                                )
                             )
-                        )
-                    if len(c_faces) < ntri:
-                        coarsen_meshes += 1
-                        coarsen_before += ntri
-                        coarsen_after += len(c_faces)
-                        parts = list(split_geom(c_verts, c_uvs, c_faces, c_norms))
-                    else:
-                        parts = list(split_node(node))
+                        if len(c_faces) < ntri:
+                            coarsen_meshes += 1
+                            coarsen_before += ntri
+                            coarsen_after += len(c_faces)
+                            coarsened = True
+                if has_repairs or coarsened:
+                    parts = list(split_geom(c_verts, c_uvs, c_faces, c_norms))
                 else:
                     parts = list(split_node(node))
             else:
@@ -1100,7 +1112,7 @@ def main():
                             "lod_out": row.get("lod_out", 0.0),
                             "blend": row.get("needs_blend", False),
                             "radius": row.get("radius", 0.0),
-                            "tris": len(geom[2]) if coarsening > 0.0 else row["tris"],
+                            "tris": len(geom[2]) if (coarsening > 0.0 or has_repairs) else row["tris"],
                         })
                         if shards > 1:
                             # Where this belongs in a single run's list;

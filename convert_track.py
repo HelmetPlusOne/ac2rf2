@@ -427,6 +427,330 @@ def drop_coplanar_duplicates(rows, points, gap=0.01):
     return dropped
 
 
+_CLONE_SUFFIX_RE = re.compile(r"^(.*?)(?:[._]\d{3})$")
+
+
+def _clone_base_name(name):
+    """Strip a Blender/FBX numeric clone suffix (.001, _001) when present."""
+    m = _CLONE_SUFFIX_RE.match(name or "")
+    return m.group(1) if m else (name or "")
+
+
+def _has_clone_suffix(name):
+    return bool(_CLONE_SUFFIX_RE.match(name or ""))
+
+
+def _lod_ranges_overlap(ra, rb):
+    """Return True when two meshes can be visible simultaneously by LOD range."""
+    a_in = float(ra.get("lod_in") or 0.0)
+    a_out = float(ra.get("lod_out") or 0.0)
+    b_in = float(rb.get("lod_in") or 0.0)
+    b_out = float(rb.get("lod_out") or 0.0)
+    if a_out > 0.0 and b_in >= a_out:
+        return False
+    if b_out > 0.0 and a_in >= b_out:
+        return False
+    return True
+
+
+def extract_world_triangles(node):
+    """Return world-space non-degenerate triangle arrays for a KN5 mesh node.
+
+    Returns ``(p0, p1, p2, centroids, normals, face_indices)`` as compact
+    float32/int32 numpy arrays, or ``None`` if the node has no valid triangles.
+    Normals follow the rendered front-face winding (including any negative
+    determinant mirror transform on the node chain).
+    """
+    import numpy as np
+    verts, idx = node.verts, node.indices
+    ntri = (node.index_count or 0) // 3
+    if not ntri or not verts or not idx:
+        return None
+    m = np.eye(4, dtype=np.float64)
+    cur = node
+    while cur is not None:
+        if cur.matrix and len(cur.matrix) == 16:
+            m = m @ np.asarray(cur.matrix, dtype=np.float64).reshape(4, 4)
+        cur = cur.parent
+    pts = np.asarray(verts, dtype=np.float64)
+    if not np.allclose(m, np.eye(4)):
+        ones = np.ones((len(pts), 1), dtype=np.float64)
+        pts = (np.hstack([pts, ones]) @ m)[:, :3]
+    tri_idx = np.asarray(idx[:ntri * 3], dtype=np.int32).reshape(ntri, 3)
+    if tri_idx.max() >= len(pts) or tri_idx.min() < 0:
+        return None
+    p0 = pts[tri_idx[:, 0]]
+    p1 = pts[tri_idx[:, 1]]
+    p2 = pts[tri_idx[:, 2]]
+    cr = np.cross(p1 - p0, p2 - p0)
+    ln = np.linalg.norm(cr, axis=1)
+    valid = ln > 1e-5
+    if not np.any(valid):
+        return None
+    vi = np.nonzero(valid)[0].astype(np.int32)
+    sign = 1.0 if float(np.linalg.det(m[:3, :3])) >= 0.0 else -1.0
+    norms = ((sign * cr[vi]) / ln[vi, None]).astype(np.float32)
+    vp0 = p0[vi].astype(np.float32)
+    vp1 = p1[vi].astype(np.float32)
+    vp2 = p2[vi].astype(np.float32)
+    cent = ((p0[vi] + p1[vi] + p2[vi]) / 3.0).astype(np.float32)
+    return (vp0, vp1, vp2, cent, norms, vi)
+
+
+def _tris_match_vertices(pa, pb, tol):
+    """Return True when the 3 corners of triangle pa match pb 1-to-1 within tol."""
+    used = 0
+    for i in range(3):
+        matched = False
+        for j in range(3):
+            if used & (1 << j):
+                continue
+            if (abs(float(pa[i][0]) - float(pb[j][0])) <= tol
+                    and abs(float(pa[i][1]) - float(pb[j][1])) <= tol
+                    and abs(float(pa[i][2]) - float(pb[j][2])) <= tol):
+                used |= (1 << j)
+                matched = True
+                break
+        if not matched:
+            return False
+    return True
+
+
+def _pick_front_vs_back(ra, rb, opp_pairs, tri_a, tri_b, line_pts):
+    """Decide which mesh of a front/back sign clone pair stays front vs flips.
+
+    Returns ``(front_idx, back_idx)`` as ``(0, 1)`` to keep ``ra`` and flip
+    ``rb``, or ``(1, 0)`` to keep ``rb`` and flip ``ra``.
+    """
+    import numpy as np
+    if ra.get("physical") and not rb.get("physical"):
+        return 0, 1
+    if rb.get("physical") and not ra.get("physical"):
+        return 1, 0
+
+    # On mixed front/back pairs (e.g. melbourne_1998 obj6347 vs obj6347.001),
+    # the front mesh faces oncoming traffic along the racing line on the
+    # already-flipped triangles while the backside mesh faces away.
+    if opp_pairs and line_pts and len(line_pts) >= 2:
+        lp = np.asarray(line_pts, dtype=np.float64)
+        ldirs = np.roll(lp, -1, axis=0) - lp
+        ldirs /= np.maximum(np.linalg.norm(ldirs, axis=1, keepdims=True), 1e-9)
+        c_a, n_a, fi_a = tri_a[3], tri_a[4], tri_a[5]
+        c_b, n_b, fi_b = tri_b[3], tri_b[4], tri_b[5]
+        pos_a = {int(f): k for k, f in enumerate(fi_a)}
+        pos_b = {int(f): k for k, f in enumerate(fi_b)}
+        score_a = score_b = 0
+        for fa, fb in opp_pairs:
+            ka, kb = pos_a.get(fa), pos_b.get(fb)
+            if ka is None or kb is None:
+                continue
+            pt = c_a[ka].astype(np.float64)
+            wi = int(np.argmin(np.sum((lp - pt) ** 2, axis=1)))
+            oncoming = -ldirs[wi]
+            if float(np.dot(n_a[ka], oncoming)) > 0.25:
+                score_a += 1
+            if float(np.dot(n_b[kb], oncoming)) > 0.25:
+                score_b += 1
+        if score_a != score_b:
+            return (0, 1) if score_a > score_b else (1, 0)
+
+    a_clone = _has_clone_suffix(ra.get("mesh", ""))
+    b_clone = _has_clone_suffix(rb.get("mesh", ""))
+    if a_clone != b_clone:
+        return (1, 0) if a_clone else (0, 1)
+    return 0, 1
+
+
+def fix_coincident_triangles(rows, world_tris, line_pts=None, tol=0.002):
+    """Detect and repair exact coincident same-normal triangles across meshes.
+
+    Handles two exact-vertex Z-fighting bugs found in AC tracks:
+      1. Same-material exact duplicates: drops the duplicate triangle(s) from
+         the secondary non-physical mesh.
+      2. Front/back sign clone pairs (e.g. melbourne_1998's ``obj6347`` vs
+         ``obj6347.001`` where some backside quads were left with unflipped
+         normals): marks the unflipped triangles on the backside mesh in
+         ``row["flip_faces"]`` so ``blender_stage`` reverses their winding and
+         vertex normals.
+
+    Only non-physical, non-decal, non-blended rendered meshes are modified.
+    Returns ``(flipped_count, dropped_count)``.
+    """
+    import numpy as np
+
+    active = [
+        r for r in rows
+        if r.get("render", True)
+        and not r.get("lod_of")
+        and not r.get("decal")
+        and not r.get("needs_blend")
+        and r.get("id") in world_tris
+        and world_tris[r["id"]] is not None
+    ]
+    if len(active) < 2:
+        return 0, 0
+
+    all_p0, all_p1, all_p2, all_c, all_n, all_mi, all_ti = [], [], [], [], [], [], []
+    for mi, r in enumerate(active):
+        vp0, vp1, vp2, cent, norms, vi = world_tris[r["id"]]
+        all_p0.append(vp0)
+        all_p1.append(vp1)
+        all_p2.append(vp2)
+        all_c.append(cent)
+        all_n.append(norms)
+        all_mi.append(np.full(len(vi), mi, dtype=np.int32))
+        all_ti.append(vi)
+
+    p0 = np.concatenate(all_p0, axis=0)
+    p1 = np.concatenate(all_p1, axis=0)
+    p2 = np.concatenate(all_p2, axis=0)
+    c = np.concatenate(all_c, axis=0)
+    n = np.concatenate(all_n, axis=0)
+    mi_arr = np.concatenate(all_mi, axis=0)
+    ti_arr = np.concatenate(all_ti, axis=0)
+    total = len(c)
+    if total < 2:
+        return 0, 0
+
+    cell = max(tol * 2.5, 0.005)
+    seen_pairs = set()
+    pair_same = defaultdict(list)
+    pair_opp = defaultdict(list)
+
+    # Two half-cell shifted grids guarantee any two centroids within tol
+    # collide in at least one pass, in O(T log T) vectorized numpy.
+    for shift in (0.0, cell * 0.5):
+        q = np.floor((c.astype(np.float64) + shift) / cell).astype(np.int64)
+        q_view = np.ascontiguousarray(q).view(
+            np.dtype((np.void, q.dtype.itemsize * 3))).ravel()
+        order = np.argsort(q_view, kind="mergesort")
+        qs = q_view[order]
+        neq = np.empty(total + 1, dtype=bool)
+        neq[0] = True
+        neq[-1] = True
+        neq[1:-1] = qs[1:] != qs[:-1]
+        starts = np.nonzero(neq)[0]
+        lengths = np.diff(starts)
+        multi = np.nonzero(lengths >= 2)[0]
+        for idx_run in multi:
+            s = int(starts[idx_run])
+            e = int(starts[idx_run + 1])
+            if e - s > 64:
+                continue
+            grp = order[s:e]
+            g_mi = mi_arr[grp]
+            if np.all(g_mi == g_mi[0]):
+                continue
+            for a_k in range(len(grp)):
+                ia = int(grp[a_k])
+                ma = int(mi_arr[ia])
+                for b_k in range(a_k + 1, len(grp)):
+                    ib = int(grp[b_k])
+                    mb = int(mi_arr[ib])
+                    if ma == mb:
+                        continue
+                    if ma > mb:
+                        ia_, ib_, ma_, mb_ = ib, ia, mb, ma
+                    else:
+                        ia_, ib_, ma_, mb_ = ia, ib, ma, mb
+                    if not _lod_ranges_overlap(active[ma_], active[mb_]):
+                        continue
+                    key = (ma_, int(ti_arr[ia_]), mb_, int(ti_arr[ib_]))
+                    if key in seen_pairs:
+                        continue
+                    if float(np.max(np.abs(c[ia_] - c[ib_]))) > tol:
+                        continue
+                    dot = float(np.dot(n[ia_], n[ib_]))
+                    if abs(dot) < 0.99:
+                        continue
+                    va3 = (p0[ia_], p1[ia_], p2[ia_])
+                    vb3 = (p0[ib_], p1[ib_], p2[ib_])
+                    if _tris_match_vertices(va3, vb3, tol):
+                        seen_pairs.add(key)
+                        if dot > 0.0:
+                            pair_same[(ma_, mb_)].append(
+                                (int(ti_arr[ia_]), int(ti_arr[ib_])))
+                        else:
+                            pair_opp[(ma_, mb_)].append(
+                                (int(ti_arr[ia_]), int(ti_arr[ib_])))
+
+    flip_by_id = defaultdict(set)
+    drop_by_id = defaultdict(set)
+
+    for (ma, mb), same_pairs in pair_same.items():
+        ra, rb = active[ma], active[mb]
+        if ra.get("physical") and rb.get("physical"):
+            continue
+        opp_pairs = pair_opp.get((ma, mb), [])
+        same_mat = (ra.get("material_key") == rb.get("material_key"))
+
+        if same_mat:
+            if ra.get("physical"):
+                sec = 1
+            elif rb.get("physical"):
+                sec = 0
+            elif _has_clone_suffix(ra.get("mesh", "")) and not _has_clone_suffix(rb.get("mesh", "")):
+                sec = 0
+            else:
+                sec = 1
+            target = rb if sec == 1 else ra
+            for fa, fb in same_pairs:
+                drop_by_id[target["id"]].add(fb if sec == 1 else fa)
+            continue
+
+        # Different materials: only repair clear front/back clone pairs
+        # (either mixed front/back faces already exist, or one mesh is a
+        # numeric clone covering at least half of the base mesh).
+        is_clone = (
+            _clone_base_name(ra.get("mesh", "")).lower()
+            == _clone_base_name(rb.get("mesh", "")).lower()
+        )
+        min_tris = max(1, min(int(ra.get("tris") or 0), int(rb.get("tris") or 0)))
+        if not opp_pairs and not (is_clone and len(same_pairs) >= 0.5 * min_tris):
+            continue
+
+        _front, back = _pick_front_vs_back(
+            ra, rb, opp_pairs, world_tris[ra["id"]], world_tris[rb["id"]], line_pts)
+        target = rb if back == 1 else ra
+        if target.get("physical"):
+            continue
+        for fa, fb in same_pairs:
+            flip_by_id[target["id"]].add(fb if back == 1 else fa)
+
+    flipped_total = 0
+    dropped_total = 0
+    flipped_meshes = 0
+    dropped_meshes = 0
+    row_by_id = {r["id"]: r for r in rows}
+    for mid in set(flip_by_id) | set(drop_by_id):
+        row = row_by_id.get(mid)
+        if row is None:
+            continue
+        drops = sorted(drop_by_id.get(mid, ()))
+        flips = sorted(flip_by_id.get(mid, set()) - set(drops))
+        if drops:
+            row["drop_faces"] = drops
+            dropped_total += len(drops)
+            dropped_meshes += 1
+            if not row.get("physical") and len(drops) >= int(row.get("tris") or 0):
+                row["render"] = False
+        if flips:
+            row["flip_faces"] = flips
+            flipped_total += len(flips)
+            flipped_meshes += 1
+
+    if flipped_total or dropped_total:
+        parts = []
+        if flipped_total:
+            parts.append("flipped %d unflipped back-face triangle(s) across %d mesh(es)"
+                         % (flipped_total, flipped_meshes))
+        if dropped_total:
+            parts.append("dropped %d exact duplicate triangle(s) across %d mesh(es)"
+                         % (dropped_total, dropped_meshes))
+        print("   coincident faces: " + "; ".join(parts))
+    return flipped_total, dropped_total
+
+
 def uv_samples(node, out, key, per_mesh=200):
     """Triangle-centre UVs for this mesh, wrapped into the texture.
 
@@ -1710,6 +2034,7 @@ def main():
     # backdrop test.
     row_at = {m["id"]: m for m in mesh_rows}
     world_pts = {}
+    world_tris = {}
     uv_seen = {}
     for fi, path in enumerate(kn5_paths):
         if not os.path.exists(path):
@@ -1724,6 +2049,8 @@ def main():
             if row.get("render", True):
                 world_pts[row["id"]] = world_points(n, samples=1500)
                 uv_samples(n, uv_seen, row["id"])
+                if not row.get("decal") and not row.get("needs_blend"):
+                    world_tris[row["id"]] = extract_world_triangles(n)
             if not n.uvs or not n.verts:
                 continue
             us = [u for u, _v in n.uvs]
@@ -1846,6 +2173,8 @@ def main():
     for m in mesh_rows:
         if m.get("backdrop"):
             m["alpha_test"] = True
+    fix_coincident_triangles(mesh_rows, world_tris, line_pts=line_pts)
+    world_tris.clear()
     under = surfaces_under_rubber(mesh_rows, world_pts)
     for m in mesh_rows:
         m["under_rubber"] = m["material_key"] in under

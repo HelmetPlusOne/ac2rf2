@@ -513,3 +513,61 @@ def coarsen_geometry(verts, uvs, faces, normals, ratio, preserve_uvs=True,
         if ob is not None:
             bpy.data.objects.remove(ob, do_unlink=True)
         bpy.data.meshes.remove(me, do_unlink=True)
+
+
+def apply_face_repairs(verts, uvs, faces, normals, drop_faces=None, flip_faces=None):
+    """Apply per-triangle drops and winding/normal flips before Blender export.
+
+    ``drop_faces`` removes exact duplicate triangles; ``flip_faces`` reverses
+    triangle winding ``(a, b, c) -> (a, c, b)`` and negates vertex normals for
+    those triangles, duplicating any vertex shared with unflipped faces so
+    neighbouring unflipped triangles keep their original normals.
+    """
+    drop_set = set(drop_faces) if drop_faces else set()
+    flip_set = set(flip_faces) - drop_set if flip_faces else set()
+    if not drop_set and not flip_set:
+        return verts, uvs, faces, normals
+
+    out_verts = list(verts)
+    out_uvs = list(uvs) if uvs is not None else None
+    out_norms = list(normals) if normals is not None else None
+
+    kept_unflipped_verts = set()
+    if flip_set and out_norms is not None:
+        for ti, f in enumerate(faces):
+            if ti not in drop_set and ti not in flip_set:
+                kept_unflipped_verts.update(f)
+
+    flipped_clone = {}
+    negated_inplace = set()
+    out_faces = []
+    for ti, (a, b, c) in enumerate(faces):
+        if ti in drop_set:
+            continue
+        if ti in flip_set:
+            if out_norms is not None:
+                remapped = []
+                for vi in (a, c, b):
+                    if vi in kept_unflipped_verts:
+                        new_vi = flipped_clone.get(vi)
+                        if new_vi is None:
+                            new_vi = len(out_verts)
+                            out_verts.append(out_verts[vi])
+                            if out_uvs is not None:
+                                out_uvs.append(out_uvs[vi])
+                            nx, ny, nz = out_norms[vi]
+                            out_norms.append((-nx, -ny, -nz))
+                            flipped_clone[vi] = new_vi
+                        remapped.append(new_vi)
+                    else:
+                        if vi not in negated_inplace:
+                            nx, ny, nz = out_norms[vi]
+                            out_norms[vi] = (-nx, -ny, -nz)
+                            negated_inplace.add(vi)
+                        remapped.append(vi)
+                out_faces.append(tuple(remapped))
+            else:
+                out_faces.append((a, c, b))
+        else:
+            out_faces.append((a, b, c))
+    return out_verts, out_uvs, out_faces, out_norms
