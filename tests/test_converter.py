@@ -1674,6 +1674,75 @@ class Kn5Tests(unittest.TestCase):
         self.assertAlmostEqual(pl_ang["lane"][1][0], 7.0, places=3)
         self.assertEqual(pl_ang["garages"], pl_ang["boxes"])
 
+    def test_timing_gates_are_vertical_double_sided_and_cover_track_and_pitlane(self):
+        import json
+        import make_aiw
+        import verify_install
+
+        with tempfile.TemporaryDirectory() as root:
+            # 1. make_aiw.write_sector_polys emits vertical double-sided planes in rF2 space
+            wps = [(100.0, 1.0, float(i * 10), 6.0) for i in range(9)]
+            pl = {"lane": [(76.0, 1.0, float(i * 10), 0.0) for i in range(3)]}  # pit lane 24m to -X
+            sec_path = os.path.join(root, "sectors.json")
+            make_aiw.write_sector_polys(wps, sec_path, pl=pl)
+            with open(sec_path, encoding="utf-8") as fh:
+                specs = {s["name"]: s for s in json.load(fh)}
+            self.assertEqual(set(specs), {"xfinish", "xsector1", "xsector2"})
+            xf = specs["xfinish"]
+            self.assertEqual(len(xf["verts"]), 8)
+            self.assertEqual(len(xf["faces"]), 4)
+            xs = [v[0] for v in xf["verts"]]
+            ys = [v[1] for v in xf["verts"]]
+            # Spans vertically from y-3 to y+15 and covers both main straight (x=100) and pit lane (x=76)
+            self.assertAlmostEqual(min(ys), -2.0, places=3)
+            self.assertAlmostEqual(max(ys), 16.0, places=3)
+            self.assertLessEqual(min(xs), 70.0)
+            self.assertGreaterEqual(max(xs), 120.0)
+
+            # 2. verify_install.check_timing_gates validates rF2 v2.52 GMT bboxes against AIW
+            aiw_lines = ["[Waypoint]"]
+            for i, (wx, wy, wz, _) in enumerate(wps):
+                sec = min(2, i // 3)
+                aiw_lines.extend([
+                    "wp_pos=(%.4f,%.4f,%.4f)" % (wx, wy, wz),
+                    "wp_perp=(-1.0000,0.0000,0.0000)",
+                    "wp_width=(6.000,6.000,4.000,4.000)",
+                    "wp_score=(%d,%.3f)" % (sec, i * 10.0),
+                    "wp_branchID=(0)",
+                ])
+            aiw_path = os.path.join(root, "track.AIW")
+            with open(aiw_path, "w", encoding="utf-8") as f:
+                f.write("\n".join(aiw_lines) + "\n")
+
+            def _write_fake_rf2_gmt(path, bmin, bmax):
+                buf = bytearray(0x1E4)
+                struct.pack_into("<3f", buf, 0x0C8, *bmin)
+                struct.pack_into("<3f", buf, 0x0D4, *bmax)
+                buf[0x1BC:0x1CC] = verify_install.RF2_GMT_HEADER_SIG
+                with open(path, "wb") as fh:
+                    fh.write(buf)
+
+            gmts_dir = os.path.join(root, "GMTs")
+            os.makedirs(gmts_dir)
+            for name, spec in specs.items():
+                vs = spec["verts"]
+                bmin = (min(v[0] for v in vs), min(v[1] for v in vs), min(v[2] for v in vs))
+                bmax = (max(v[0] for v in vs), max(v[1] for v in vs), max(v[2] for v in vs))
+                _write_fake_rf2_gmt(os.path.join(gmts_dir, name + ".gmt"), bmin, bmax)
+            self.assertEqual(verify_install.check_timing_gates(gmts_dir, aiw_path), [])
+
+            # Double-mirrored X (-100 instead of +100) and flat (dy=0) gates are flagged
+            _write_fake_rf2_gmt(
+                os.path.join(gmts_dir, "xfinish.gmt"), (-120.0, -2.0, 0.0), (-80.0, 16.0, 0.0)
+            )
+            _write_fake_rf2_gmt(
+                os.path.join(gmts_dir, "xsector1.gmt"), (80.0, 1.03, 29.0), (120.0, 1.03, 31.0)
+            )
+            bad = verify_install.check_timing_gates(gmts_dir, aiw_path)
+            self.assertEqual(len(bad), 2)
+            self.assertTrue(any("xfinish off-track" in b for b in bad))
+            self.assertTrue(any("xsector1 flat" in b for b in bad))
+
 
 if __name__ == "__main__":
     unittest.main()

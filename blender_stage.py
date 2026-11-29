@@ -1167,9 +1167,12 @@ def main():
             node.image = clear_img
         for spec in json.load(open(extras_path)):
             verts = [tuple(v) for v in spec["verts"]]
-            uvs = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+            base_uvs = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+            uvs = (base_uvs * ((len(verts) + 3) // 4))[:len(verts)]
             geom = (verts, uvs, [tuple(f) for f in spec["faces"]])
-            empty, ob = build_mesh(geom, AC_TO_RF2, spec["name"],
+            # sectors.json is already in rF2 world space (mirrored once by
+            # make_aiw.py): use YZ_SWAP without MIRROR so X is not flipped back.
+            empty, ob = build_mesh(geom, YZ_SWAP, spec["name"],
                                    trig_mat, template_empty, template_ob, coll)
             for o in bpy.data.objects:
                 o.select_set(False)
@@ -1190,7 +1193,7 @@ def main():
                     exported.append({"mesh": spec["name"], "gmt": match or new[0],
                                      "material": "road_timing",
                                      "physical": True, "timing": True,
-                                     "tris": 2})
+                                     "tris": len(spec["faces"])})
                     if shards > 1:
                         # After every mesh, as in a single run.
                         exported[-1]["_seq"] = [seq + 1, len(exported)]

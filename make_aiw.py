@@ -777,14 +777,17 @@ def start_grid_path_offsets(wps, starts):
     return list(zip(left, right)), anchor
 
 
-def write_sector_polys(wps, path):
-    """Timing triggers.
+def write_sector_polys(wps, path, pl=None):
+    """Timing trigger planes in rF2 world space.
 
-    rF2 looks for meshes literally named xfinish, xsector1 and xsector2, and
-    refuses to build collision without them ("No sector 1 poly found"). Each is
-    a flat strip laid across the path, slightly proud of the surface.
+    rF2 looks for double-sided vertical collision planes literally named
+    ``xfinish``, ``xsector1`` and ``xsector2`` spanning across the track (and
+    across the adjacent pit lane on ``xfinish``) from below ground up to
+    +15 m so car chassis collision boxes reliably pass through them to count
+    laps and sector times.
     """
     n = len(wps)
+    pit_lane = (pl.get("lane") if pl else None) or ()
     out = []
     for name, idx in (("xfinish", 0),
                       ("xsector1", n // 3),
@@ -795,17 +798,30 @@ def write_sector_polys(wps, path):
         flen = math.hypot(fx, fz) or 1.0
         fx, fz = fx / flen, fz / flen
         px, pz = -fz, fx
-        wide = max(6.0, half + 4.0)
-        long = 1.0
-        y += 0.03
-        corners = [
-            (x - px * wide - fx * long, y, z - pz * wide - fz * long),
-            (x + px * wide - fx * long, y, z + pz * wide - fz * long),
-            (x + px * wide + fx * long, y, z + pz * wide + fz * long),
-            (x - px * wide + fx * long, y, z - pz * wide + fz * long),
+        left_w = max(20.0, half + 10.0)
+        right_w = max(20.0, half + 10.0)
+        if name == "xfinish" and pit_lane:
+            for lx, _ly, lz, _lyaw in pit_lane:
+                dx, dz = lx - x, lz - z
+                along = abs(dx * fx + dz * fz)
+                if along <= 30.0:
+                    lat = dx * px + dz * pz
+                    if lat < 0.0:
+                        left_w = max(left_w, min(60.0, abs(lat) + 12.0))
+                    else:
+                        right_w = max(right_w, min(60.0, abs(lat) + 12.0))
+        y0 = y - 3.0
+        y1 = y + 15.0
+        quad = [
+            (x - px * left_w, y0, z - pz * left_w),
+            (x + px * right_w, y0, z + pz * right_w),
+            (x + px * right_w, y1, z + pz * right_w),
+            (x - px * left_w, y1, z - pz * left_w),
         ]
-        out.append({"name": name, "verts": corners,
-                    "faces": [[0, 1, 2], [0, 2, 3]]})
+        # Double-sided vertical plane (front + back faces)
+        verts = quad + list(quad)
+        faces = [[0, 1, 2], [0, 2, 3], [4, 6, 5], [4, 7, 6]]
+        out.append({"name": name, "verts": verts, "faces": faces})
     with open(path, "w", encoding="utf-8") as f:
         json.dump(out, f, indent=1)
     print("wrote %d sector polys -> %s" % (len(out), path))
@@ -1474,7 +1490,7 @@ def build(track_dir, out_path, layout):
     with open(out_path, "w", encoding="utf-8") as f:
         f.write("\n".join(L) + "\n")
     print("wrote %s" % out_path)
-    write_sector_polys(wps, os.path.join(os.path.dirname(out_path), "sectors.json"))
+    write_sector_polys(wps, os.path.join(os.path.dirname(out_path), "sectors.json"), pl=pl)
     return {"waypoints": n, "length": length, "grid": len(starts), "pits": len(pits)}
 
 
