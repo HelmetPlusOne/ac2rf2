@@ -1607,6 +1607,73 @@ class Kn5Tests(unittest.TestCase):
         )
         self.assertEqual(expanded, {"ROAD271", "ROADGRD", "ROADLARG"})
 
+    def test_make_aiw_ac_pits_dedup_team_garages_and_parallel_vs_point_to_point(self):
+        import math
+        import make_aiw
+
+        self.assertFalse(make_aiw.GARAGES_AT_GRID)
+
+        # 1. Deduplicate identical node names / coincident markers (Targa Tas S01 pattern)
+        dups = [
+            ((0.0, 0.0, 0.0), 0.5, "AC_PIT_0"),
+            ((0.0, 0.0, 0.0), 0.5, "AC_PIT_0"),
+            ((0.1, 0.0, 0.1), 0.5, "AC_PIT_0_mesh"),
+            ((0.0, 0.0, 6.0), 0.5, "AC_PIT_1"),
+        ]
+        deduped = make_aiw.deduplicate_markers(dups)
+        self.assertEqual(len(deduped), 2)
+        self.assertEqual([n for _, _, n in deduped], ["AC_PIT_0", "AC_PIT_1"])
+
+        # 2. Team garage interleaving: zero overlaps for BOTH 2-car teams and 1-car teams
+        boxes = [(0.0, 0.0, float(i * 7), 0.0) for i in range(10)]
+        teams = make_aiw.assign_pit_team_garages(boxes, boxes)
+        self.assertEqual(len(teams), 10)
+        # First 5 teams (2-car series -> 10 cars using GarPos 0 & 1) cover all 10 unique stalls
+        two_car_stalls = {g for _b, gs in teams[:5] for g in gs[:2]}
+        self.assertEqual(len(two_car_stalls), 10)
+        # All 10 teams (1-car series -> 10 cars using GarPos 0) cover all 10 unique stalls
+        one_car_stalls = {gs[0] for _b, gs in teams}
+        self.assertEqual(len(one_car_stalls), 10)
+
+        # 3. Parallel pit lane (Melbourne-like): offsets fast lane laterally toward track
+        wps = [(20.0, 0.0, float(z), 6.0) for z in range(-40, 120, 6)]
+
+        class _RectGround:
+            def __init__(self, x_min, x_max, z_min, z_max):
+                self.b = (x_min, x_max, z_min, z_max)
+
+            def on_road(self, x, z):
+                return self.b[0] <= x <= self.b[1] and self.b[2] <= z <= self.b[3]
+
+            def height(self, x, z, fallback):
+                return fallback
+
+        pits_par = [((0.0, 0.0, float(i * 7)), 0.0, "AC_PIT_%d" % i) for i in range(6)]
+        pl_mel = make_aiw.pitlane_from_ac(pits_par, wps, _RectGround(-5.0, 6.0, -20.0, 60.0))
+        self.assertIsNotNone(pl_mel)
+        self.assertTrue(pl_mel["from_ac"])
+        # Garages sit directly at AC_PIT positions (no 6m backward shift)
+        self.assertEqual(pl_mel["garages"], pl_mel["boxes"])
+        # Fast lane offset +4.5m toward main track (x=20) with lead-in and lead-out points
+        self.assertEqual(len(pl_mel["lane"]), 8)
+        self.assertAlmostEqual(pl_mel["lane"][1][0], 4.5, places=3)
+        self.assertLess(pl_mel["lane"][0][2], pl_mel["boxes"][0][2])
+        self.assertGreater(pl_mel["lane"][-1][2], pl_mel["boxes"][-1][2])
+
+        # 4. Narrow point-to-point road (Targa Tas S01-like): stays on-road at 0m lateral offset
+        wps_p2p = [(0.0, 0.0, float(z), 4.0) for z in range(-10, 200, 6)]
+        pl_p2p = make_aiw.pitlane_from_ac(pits_par, wps_p2p, _RectGround(-2.0, 2.0, -20.0, 200.0))
+        self.assertIsNotNone(pl_p2p)
+        self.assertEqual(pl_p2p["garages"], pl_p2p["boxes"])
+        self.assertAlmostEqual(pl_p2p["lane"][1][0], 0.0, places=3)
+
+        # 5. Angled/perpendicular garages: projects pit lane forward along stall heading (+X)
+        pits_ang = [((0.0, 0.0, float(i * 7)), math.pi / 2.0, "AC_PIT_%d" % i) for i in range(6)]
+        pl_ang = make_aiw.pitlane_from_ac(pits_ang, wps, _RectGround(-2.0, 12.0, -20.0, 60.0))
+        self.assertIsNotNone(pl_ang)
+        self.assertAlmostEqual(pl_ang["lane"][1][0], 7.0, places=3)
+        self.assertEqual(pl_ang["garages"], pl_ang["boxes"])
+
 
 if __name__ == "__main__":
     unittest.main()

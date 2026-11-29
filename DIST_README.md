@@ -8,6 +8,7 @@ Converted tracks are automatically packaged into MAS archives and an `.rfcmp` co
 
 ### TBD
 
+- **AC pit & garage spawns for Practice/Qualifying (`make_aiw.py`)**: Spawns Practice and Qualifying sessions in AC's verified `AC_PIT_*` pit stalls instead of the race starting grid, deduplicates coincident `AC_START_*`/`AC_PIT_*` markers (e.g. `targa_tas_21_s1_high_plains`), auto-detects parallel vs. angled pit lanes (offsetting parallel fast lanes toward the track with lead-in/lead-out points while keeping narrow point-to-point stages on-road), interleaves `GarPos` stalls for 1-car and 2-car teams (`garagespots=3`), and sets `LeftHandedPits` and perpendicular pit-lane vectors from the pit lane tangent.
 - **CSP `[SHADER_REPLACEMENT_...]` multilayer resources & unified road surfaces**: Applies `RESOURCE_*` / `RESOURCE_TEXTURE_*` / `RESOURCE_FILE_*` texture bindings and specular/multilayer `PROP_*` overrides from `ext_config.ini` (reverting injected multilayer slots if a later rule switches away from multilayer), propagates `under_rubber` across sibling road materials sharing the same multilayer detail signature, and adds UV-scale/flatness fallbacks for short road strips (`<= 20 m`), fixing mismatched main-straight/start-finish road surfaces (e.g. `melbourne_1998`).
 
 ### 29 Nov 2026

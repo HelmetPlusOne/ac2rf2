@@ -32,9 +32,14 @@ AI_BOUNDARY_MARGIN = -2.0
 START_LANE_HOLD_DISTANCE = 30.0
 START_LANE_BLEND_DISTANCE = 60.0
 START_GRID_MARGIN_DISTANCE = 15.0
-GARAGE_BACK = 6.0   # metres behind the pit box
-# Spawn every session on AC's start spots instead of behind the pit boxes.
-GARAGES_AT_GRID = True
+GARAGE_BACK = 6.0   # metres behind the pit box (unused for AC_PIT spawns)
+# Spawn Practice/Qualifying at AC's verified AC_PIT spots when available
+# (falling back to AC_START only when the track defines no usable pit stalls).
+GARAGES_AT_GRID = False
+PIT_PARALLEL_ALIGN = 0.7
+PIT_PARALLEL_OFFSETS = (4.5, 3.5, 2.5)
+PIT_ANGLED_OFFSETS = (7.0, 5.0, 3.5)
+PIT_LEAD_DISTANCES = (8.0, 4.0)
 
 
 def _memory_status():
@@ -878,62 +883,208 @@ def select_pit_cluster(boxes, lane, max_spots=MAX_PIT_SPOTS,
             len(clusters))
 
 
-def pitlane_from_ac(pits, wps, ground):
-    """Build the pit lane from AC's own pit boxes.
+def deduplicate_markers(items, min_dist=0.5, max_dy=1.0):
+    """Drop duplicate KN5 markers sharing a name or exact 3D position.
 
-    AC marks every real pit stall with an AC_PIT dummy facing the lane. Using
-    those puts cars in the actual pit boxes, instead of the invented row beside
-    the racing line that a generated lane produces.
+    Some AC tracks (e.g. targa_tas_21_s1_high_plains) export both a transform
+    node and a child mesh node under the same AC_START_* / AC_PIT_* name at the
+    identical coordinates, which otherwise creates overlapping double stalls.
+    """
+    out = []
+    seen_names = set()
+    min_d2 = min_dist * min_dist
+    for pos, yaw, name in items:
+        nkey = (name or "").strip().casefold()
+        if nkey and nkey in seen_names:
+            continue
+        dup_pos = any(
+            abs(p[1] - pos[1]) <= max_dy
+            and (p[0] - pos[0]) ** 2 + (p[2] - pos[2]) ** 2 <= min_d2
+            for p, _y, _n in out
+        )
+        if dup_pos:
+            continue
+        if nkey:
+            seen_names.add(nkey)
+        out.append((pos, yaw, name))
+    return out
+
+
+def assign_pit_team_garages(pit_boxes, pit_garages):
+    """Build rF2 [PITS] team entries ``(pit_box, (gar0, gar1, gar2))``.
+
+    In rF2, 2-car teams share one TeamIndex (spawning teammates at GarPos 0
+    and GarPos 1), while 1-car teams each take their own TeamIndex (GarPos 0).
+    Interleaving adjacent stalls across the first N//2 teams (0+1, 2+3, ...)
+    and second half (1+0, 3+2, ...) ensures zero overlapping spawns for BOTH
+    2-car-per-team series (up to N cars) and 1-car-per-team series (up to N
+    cars) while keeping ``pitspots == N``.
+    """
+    n = len(pit_boxes)
+    if n == 0:
+        return []
+    if n == 1:
+        g = pit_garages[0]
+        return [(pit_boxes[0], (g, g, g))]
+
+    half = n // 2
+    teams = []
+    for t in range(half):
+        i0 = 2 * t
+        i1 = i0 + 1
+        g0, g1 = pit_garages[i0], pit_garages[i1]
+        teams.append((pit_boxes[i0], (g0, g1, g0)))
+    for t in range(half, n):
+        # Cover odd stalls (1, 3, 5, ...) plus the trailing stall if n is odd.
+        idx = 2 * (t - half) + 1
+        if idx >= n:
+            idx = n - 1
+        mate = idx - 1 if idx > 0 else 0
+        g0, g1 = pit_garages[idx], pit_garages[mate]
+        teams.append((pit_boxes[idx], (g0, g1, g0)))
+    return teams
+
+
+def pitlane_from_ac(pits, wps, ground):
+    """Build the pit lane and garages from AC's own AC_PIT_* spawn dummies.
+
+    In AC, AC_PIT_* markers are already the exact obstacle-free spawn positions
+    used for Practice and Qualifying. Using them directly for both PitPos and
+    GarPos avoids pushing cars backward into pit buildings or neighbouring
+    stalls. Parallel pit lanes (like Melbourne) offset the AI pit fast lane
+    laterally toward the track when drivable tarmac fits; angled garages
+    project forward along the box heading; narrow point-to-point stages where
+    pits sit directly on the main road (like Targa Tas S01) keep the lane along
+    the boxes without going off-road.
     """
     if len(pits) < 4:
         return None
-    boxes, lane = [], []
-    for pos, yaw, _name in pits:
-        fx, fz = math.sin(yaw), math.cos(yaw)
-        lx, lz = pos[0] + fx * PIT_LANE_AHEAD, pos[2] + fz * PIT_LANE_AHEAD
-        if not ground.on_road(lx, lz):
-            lx, lz = pos[0] - fx * PIT_LANE_AHEAD, pos[2] - fz * PIT_LANE_AHEAD
-            if not ground.on_road(lx, lz):
-                continue
-        boxes.append((pos[0], pos[1], pos[2], yaw))
-        lane.append((lx, ground.height(lx, lz, pos[1]), lz, yaw))
-    if len(lane) < 4:
-        return None
+    raw_boxes = [(pos[0], pos[1], pos[2], yaw) for pos, yaw, _name in pits]
+    on_road_boxes = [b for b in raw_boxes if ground.on_road(b[0], b[2])]
+    if len(on_road_boxes) >= 4:
+        raw_boxes = on_road_boxes
 
-    raw_count = len(lane)
-    boxes, lane, n_clusters = select_pit_cluster(boxes, lane)
-    if len(lane) < 4:
+    raw_count = len(raw_boxes)
+    boxes, _unused, n_clusters = select_pit_cluster(raw_boxes, raw_boxes)
+    if len(boxes) < 4:
         return None
-    if n_clusters > 1 or len(lane) < raw_count:
+    if n_clusters > 1 or len(boxes) < raw_count:
         print("pit lane clusters: %d -> using largest contiguous pit area (%d of %d stalls)"
-              % (n_clusters, len(lane), raw_count))
-
-    # Garages sit behind each box, away from the lane.
-    garages = []
-    for bx, by, bz, byaw in boxes:
-        gx = bx - math.sin(byaw) * GARAGE_BACK
-        gz = bz - math.cos(byaw) * GARAGE_BACK
-        if not ground.on_road(gx, gz):
-            gx, gz = bx, bz
-        garages.append((gx, ground.height(gx, gz, by) if ground.on_road(gx, gz) else by,
-                        gz, byaw))
+              % (n_clusters, len(boxes), raw_count))
 
     def nearest(p):
         return min(range(len(wps)),
                    key=lambda i: (wps[i][0] - p[0]) ** 2 + (wps[i][2] - p[2]) ** 2)
 
+    entry, exit_ = nearest(boxes[0]), nearest(boxes[-1])
+    # Ensure the pit row runs in the same direction as the main track.
+    nw = len(wps)
+    if entry != exit_:
+        if (exit_ - entry) % nw > nw // 2:
+            boxes.reverse()
+            entry, exit_ = nearest(boxes[0]), nearest(boxes[-1])
+    else:
+        w0 = wps[entry]
+        w1 = wps[(entry + 1) % nw]
+        tx, tz = w1[0] - w0[0], w1[2] - w0[2]
+        if (boxes[-1][0] - boxes[0][0]) * tx + (boxes[-1][2] - boxes[0][2]) * tz < 0.0:
+            boxes.reverse()
+
+    rx = boxes[-1][0] - boxes[0][0]
+    rz = boxes[-1][2] - boxes[0][2]
+    rlen = math.hypot(rx, rz)
+    if rlen > 1e-3:
+        rx, rz = rx / rlen, rz / rlen
+    else:
+        rx, rz = math.sin(boxes[0][3]), math.cos(boxes[0][3])
+
+    align = sum(abs(math.sin(b[3]) * rx + math.cos(b[3]) * rz) for b in boxes) / len(boxes)
+    lane = []
+    lateral_used = 0.0
+
+    if align >= PIT_PARALLEL_ALIGN:
+        # Parallel pit boxes: offset fast lane laterally toward main track if tarmac fits.
+        mid_b = boxes[len(boxes) // 2]
+        mid_w = wps[nearest(mid_b)]
+        nx, nz = -rz, rx
+        if nx * (mid_w[0] - mid_b[0]) + nz * (mid_w[2] - mid_b[2]) < 0.0:
+            nx, nz = -nx, -nz
+        chosen_off = 0.0
+        for sign in (1.0, -1.0):
+            found = False
+            for off in PIT_PARALLEL_OFFSETS:
+                ok = sum(
+                    1 for bx, _by, bz, _byaw in boxes
+                    if ground.on_road(bx + nx * sign * off, bz + nz * sign * off)
+                )
+                if ok >= math.ceil(0.75 * len(boxes)):
+                    chosen_off = sign * off
+                    found = True
+                    break
+            if found:
+                break
+        lateral_used = chosen_off
+        for bx, by, bz, byaw in boxes:
+            lx = bx + nx * chosen_off
+            lz = bz + nz * chosen_off
+            if chosen_off != 0.0 and not ground.on_road(lx, lz):
+                lx, lz = bx, bz
+            ly = ground.height(lx, lz, by) if ground.on_road(lx, lz) else by
+            lane.append((lx, ly, lz, byaw))
+    else:
+        # Angled / perpendicular garages: project forward along each stall heading.
+        kept_boxes = []
+        for bx, by, bz, byaw in boxes:
+            fx, fz = math.sin(byaw), math.cos(byaw)
+            placed = None
+            for off in PIT_ANGLED_OFFSETS + (-PIT_LANE_AHEAD,):
+                lx, lz = bx + fx * off, bz + fz * off
+                if ground.on_road(lx, lz):
+                    placed = (lx, ground.height(lx, lz, by), lz, byaw)
+                    break
+            if placed is None:
+                placed = (bx, by, bz, byaw)
+            kept_boxes.append((bx, by, bz, byaw))
+            lane.append(placed)
+        boxes = kept_boxes
+
+    # Extend pit lane by one lead-in point before Stall 0 and one lead-out point
+    # after the last stall so pit entry/exit bracket every pit box cleanly.
+    lead_dists = (4.0,) if (align >= PIT_PARALLEL_ALIGN and lateral_used == 0.0) else PIT_LEAD_DISTANCES
+    for d in lead_dists:
+        lx = lane[0][0] - rx * d
+        lz = lane[0][2] - rz * d
+        if ground.on_road(lx, lz):
+            lane.insert(0, (lx, ground.height(lx, lz, lane[0][1]), lz, lane[0][3]))
+            break
+    for d in lead_dists:
+        lx = lane[-1][0] + rx * d
+        lz = lane[-1][2] + rz * d
+        if ground.on_road(lx, lz):
+            lane.append((lx, ground.height(lx, lz, lane[-1][1]), lz, lane[-1][3]))
+            break
+
     entry, exit_ = nearest(lane[0]), nearest(lane[-1])
-    # The row was ordered along its own axis, which may point against the
-    # direction of travel. Cars would then drive the pit lane backwards.
-    if (exit_ - entry) % len(wps) > len(wps) // 2:
-        lane.reverse()
-        boxes.reverse()
-        garages.reverse()
-        entry, exit_ = nearest(lane[0]), nearest(lane[-1])
-    print("pit lane from AC: %d boxes, entry at wp %d, exit at wp %d"
-          % (len(boxes), entry, exit_))
+
+    # Determine pit box side relative to pit lane travel direction for LeftHandedPits.
+    # cross(row_dir, lane->box): negative => boxes sit on left side (LeftHandedPits=1).
+    cross_sum = 0.0
+    for bx, _by, bz, _byaw in boxes:
+        near_l = min(lane, key=lambda lp: (lp[0] - bx) ** 2 + (lp[2] - bz) ** 2)
+        cross_sum += rx * (bz - near_l[2]) - rz * (bx - near_l[0])
+    side = -1 if cross_sum < -0.5 else 1
+
+    # Garages sit directly at AC's verified AC_PIT_* spawn positions & headings.
+    garages = list(boxes)
+    layout_kind = (
+        "parallel +%.1fm" % abs(lateral_used)
+        if align >= PIT_PARALLEL_ALIGN and lateral_used != 0.0
+        else ("on-road parallel" if align >= PIT_PARALLEL_ALIGN else "angled")
+    )
+    print("pit lane from AC: %d boxes (%s), entry at wp %d, exit at wp %d"
+          % (len(boxes), layout_kind, entry, exit_))
     return {"entry": entry, "exit": exit_, "lane": lane,
-            "boxes": boxes, "garages": garages, "side": 1}
+            "boxes": boxes, "garages": garages, "side": side, "from_ac": True}
 
 
 def build_pitlane(wps, ground):
@@ -1034,6 +1185,9 @@ def build(track_dir, out_path, layout):
     starts.sort(key=_marker_sort_key)
     pits.sort(key=_marker_sort_key)
     hotlaps.sort(key=_marker_sort_key)
+    starts = deduplicate_markers(starts)
+    pits = deduplicate_markers(pits)
+    hotlaps = deduplicate_markers(hotlaps)
 
     # Mirror once, here, so the grid, pit lane, widths and sector polys are all
     # built in the same space the meshes are exported into.
@@ -1118,17 +1272,24 @@ def build(track_dir, out_path, layout):
         print("!! no pit lane could be placed, falling back to AC pit dummies")
         pit_boxes = [(p[0], p[1], p[2], y) for p, y, _nm in (pits or starts)][:MAX_PIT_SPOTS]
         pit_garages = pit_boxes
-    # Practice starts in the garage. Built behind AC's pit boxes, the garages
-    # landed somewhere AC never spawns a car, inside buildings or off a pit
-    # lane that was not one (Wuhu Town's ran from waypoint 39 to 39). AC's own
-    # start spots are the one position every track gets right, so every
-    # session starts there for now.
     if GARAGES_AT_GRID and starts:
         pit_garages = [(p[0], p[1], p[2], y)
                        for p, y, _nm in (starts[i % len(starts)]
                                          for i in range(len(pit_boxes)))]
         print("garages: at AC's start spots (%d)" % len(starts))
-    total_wp = len(wps) + (len(pl["lane"]) + 2 * len(pl["boxes"]) if pl else 0)
+    elif pl and pl.get("from_ac"):
+        print("garages: at AC's pit stalls (%d)" % len(pit_garages))
+    elif pits:
+        print("garages: at AC's pit dummies (%d)" % len(pit_garages))
+    elif starts:
+        # Synthesized pit lane with no AC_PIT markers: spawn at start spots so
+        # Practice/Qualifying never land in an invented off-track corner.
+        pit_garages = [(p[0], p[1], p[2], y)
+                       for p, y, _nm in (starts[i % len(starts)]
+                                         for i in range(len(pit_boxes)))]
+        print("garages: at AC's start spots (no AC_PIT markers)")
+    pit_teams = assign_pit_team_garages(pit_boxes, pit_garages)
+    total_wp = len(wps) + (len(pl["lane"]) + 2 * len(pit_teams) if pl else 0)
     grid_path_offsets, start_wp = start_grid_path_offsets(wps, starts)
 
     L = []
@@ -1137,8 +1298,8 @@ def build(track_dir, out_path, layout):
     a("[Features]")
     a("pitlanes=%d" % (1 if pl else 0))
     a("startinggrid=%d" % max(1, len(starts)))
-    a("pitspots=%d" % max(1, len(pit_boxes)))
-    a("garagespots=1")
+    a("pitspots=%d" % max(1, len(pit_teams)))
+    a("garagespots=3")
     a("auxspots=0")
     a("acceptabledriverlinenoise=1.000000")
     a("StartingStretch=20.000000")
@@ -1161,15 +1322,15 @@ def build(track_dir, out_path, layout):
 
     # Every car needs a pit box and a garage on a real pit lane. Without them
     # rF2 red flags the whole field for "Exiting Pits Under Red" and aborts on
-    # entering the world.
+    # entering the world. rF2 supports 3 garage spots per team (garagespots=3).
     a("[PITS]")
-    for i, (bx, by, bz, byaw) in enumerate(pit_boxes):
-        gx, gy, gz, gyaw = pit_garages[i]
+    for i, ((bx, by, bz, byaw), gar_slots) in enumerate(pit_teams):
         a("TeamIndex=%d" % i)
         a("PitPos=(%.3f,%.3f,%.3f)" % (bx, by, bz))
         a("PitOri=(0.000,%.3f,0.000)" % face_out(byaw))
-        a("GarPos=(0,%.3f,%.3f,%.3f)" % (gx, gy, gz))
-        a("GarOri=(0,0.000,%.3f,0.000)" % face_out(gyaw))
+        for gslot, (gx, gy, gz, gyaw) in enumerate(gar_slots):
+            a("GarPos=(%d,%.3f,%.3f,%.3f)" % (gslot, gx, gy, gz))
+            a("GarOri=(%d,0.000,%.3f,0.000)" % (gslot, face_out(gyaw)))
     a("")
 
     a("[Waypoint]")
@@ -1237,10 +1398,24 @@ def build(track_dir, out_path, layout):
         lane = pl["lane"]
         m = len(lane)
         for j, (x, y, z, yaw) in enumerate(lane):
-            fx, fz = math.sin(yaw), math.cos(yaw)
-            px, pz = -fz, fx
             prev = pl["entry"] if j == 0 else n + j - 1
             nxt = pl["exit"] if j == m - 1 else n + j + 1
+            if j < m - 1:
+                nx_, ny_, nz_, _ = lane[j + 1]
+            else:
+                nx_, ny_, nz_, _ = wps[pl["exit"]]
+            vx, vy, vz = nx_ - x, ny_ - y, nz_ - z
+            # Derive pitlane perpendicular from actual lane tangent (not box yaw)
+            # so pit gates always span across the lane even when AC_PIT boxes
+            # are angled perpendicular to the pit lane.
+            if j < m - 1 and math.hypot(vx, vz) > 1e-3:
+                tx_, tz_ = vx, vz
+            elif j > 0 and math.hypot(x - lane[j - 1][0], z - lane[j - 1][2]) > 1e-3:
+                tx_, tz_ = x - lane[j - 1][0], z - lane[j - 1][2]
+            else:
+                tx_, tz_ = math.sin(yaw), math.cos(yaw)
+            tlen = math.hypot(tx_, tz_) or 1.0
+            px, pz = -tz_ / tlen, tx_ / tlen
             a("wp_pos=(%.4f,%.4f,%.4f)" % (x, y, z))
             a("wp_perp=(%.4f,0.0000,%.4f)" % (px, pz))
             a("wp_normal=(0.0000,1.0000,0.0000)")
@@ -1265,7 +1440,7 @@ def build(track_dir, out_path, layout):
         # cars, and aborts. Each box is a two waypoint stub hanging off the
         # nearest pit lane point: an approach, then the box itself.
         base = n + m
-        for bi, (bx, by, bz, byaw) in enumerate(pl["boxes"]):
+        for bi, ((bx, by, bz, byaw), _gar_slots) in enumerate(pit_teams):
             near = min(range(m), key=lambda j: (lane[j][0] - bx) ** 2
                                                + (lane[j][2] - bz) ** 2)
             lane_idx = n + near
