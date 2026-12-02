@@ -627,6 +627,28 @@ def coverage_copy(disk, ref, tex_dir, tmp, texconv, rgb_scale=1.0, alpha_disk=No
                      keep_coverage=t)
 
 
+def opaque_detail_copy(det, tex_dir, tmp, texconv):
+    """Return an opaque (BC1) copy of a two-stage detail texture if its alpha < 1.
+
+    gMotor two-stage multiply shaders (L2BUMPSPECMAPT0XT1 / L2BUMPT0XT1)
+    modulate all four channels (base.rgba * detail.rgba). AC detail maps only
+    modulate RGB and frequently store grunge/specular masks in alpha (e.g.
+    ks_nordschleife's grail_detail.dds, 33.4% < 0.75). On alpha-tested or
+    alpha-blended two-stage materials, detail alpha < 1 punches holes or fades
+    the surface; stripping it to BC1 opaque preserves RGB while keeping
+    detail.a == 1.0. Returns None when the detail is already opaque.
+    """
+    path = os.path.join(tex_dir, det)
+    sz = dds_size(path)
+    if not sz:
+        return None
+    img = to_rgba(path, tmp, sz[0], sz[1])
+    if img is None or img.shape[2] < 4 or float(img[:, :, 3].min()) >= 0.99:
+        return None
+    stem = fit_tex_stem(os.path.splitext(det)[0], "_opaque")
+    return write_dds(stem, img[:, :, :3], None, tex_dir, tmp, texconv)
+
+
 def blend_details(mat, name, probe, tex_dir, tmp, files, size, texconv):
     """A colour-neutral grain map for a painted multilayer surface.
 
@@ -1141,7 +1163,7 @@ def main():
     source = set(files.values()) | set(files)
     dropped = 0
     for f in os.listdir(tex_dir):
-        if f.endswith(("_baked.dds", "_base.dds")) and f not in source:
+        if f.endswith(("_baked.dds", "_base.dds", "_opaque.dds")) and f not in source:
             os.remove(os.path.join(tex_dir, f))
             dropped += 1
     if dropped:
@@ -1349,6 +1371,30 @@ def main():
             print("  %-22s road detail one mip down: %s" % (m["rf2_material"][:22], halved[det]))
     for ts in two_stage.values():
         ts.pop("_half", None)
+
+    # Strip non-opaque alpha from two-stage detail textures on alpha-tested or
+    # alpha-blended materials so gMotor's T0xT1 modulate (base.a * detail.a)
+    # cannot punch holes or fade the surface using AC detail-map alpha noise.
+    opaque_dets = {}
+    for m in data["meshes"]:
+        if not (m.get("alpha_test") or m.get("needs_blend") or m.get("transparent")):
+            continue
+        ts = two_stage.get(m["rf2_material"])
+        if not ts or ts.get("_opaque_det"):
+            continue
+        det = ts.get("detail")
+        if not det:
+            continue
+        if det not in opaque_dets:
+            opaque_dets[det] = opaque_detail_copy(det, tex_dir, tmp, args.texconv)
+        if opaque_dets[det]:
+            ts["detail"] = opaque_dets[det]
+            ts["_opaque_det"] = True
+            print("  %-22s stripped detail alpha: %s -> %s"
+                  % (m["rf2_material"][:22], det, opaque_dets[det]))
+    for ts in two_stage.values():
+        ts.pop("_opaque_det", None)
+
     data["baked"] = baked
     data["uv_repeat"] = repeats
     data["two_stage"] = two_stage
@@ -1365,7 +1411,8 @@ def main():
         name = m["rf2_material"]
         if name in refs:
             continue
-        tex = m.get("baked")
+        ts = m.get("two_stage") or {}
+        tex = m.get("baked") or ts.get("base")
         disk = tex if tex else files.get(m["textures"].get("txDiffuse"),
                                         m["textures"].get("txDiffuse"))
         if not disk:
@@ -1613,6 +1660,14 @@ def main():
         data["alpha_ref"][k] = CUTOUT_REF
         if made[key]:
             data["cutout_tex"][k] = made[key]
+            if k in two_stage:
+                old_base = two_stage[k].get("base")
+                two_stage[k]["base"] = made[key]
+                if (old_base and old_base != made[key] and old_base not in source
+                        and not any(ts.get("base") == old_base for ts in two_stage.values())):
+                    old_path = os.path.join(tex_dir, old_base)
+                    if os.path.exists(old_path):
+                        os.remove(old_path)
     # The rest of the over-bright materials: a darkened copy of their diffuse.
     data["dim_tex"] = {}
     dimmed = {}

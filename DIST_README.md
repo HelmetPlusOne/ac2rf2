@@ -2,9 +2,15 @@
 
 Windows converter for converting Assetto Corsa tracks into rFactor 2 locations and RFCMP packages. Drag and drop an Assetto Corsa track folder (or `.zip` archive) onto `ac2rf2.exe` to convert it. Requires an existing rFactor 2 installation.
 
+Conversion examples: https://www.youtube.com/playlist?list=PLMbsryjOMgUs
+
 Converted tracks are automatically packaged into MAS archives and an `.rfcmp` component file placed in the `out\` folder next to `ac2rf2.exe`. Copy this file to `Steam\steamapps\common\rFactor 2\Packages`. You can install the `.rfcmp` in-game using the **Content & Settings -> Manage Content** menu.
 
 ## Changelog
+
+### TBD
+
+- **Two-stage alpha-tested/blended detail alpha fix (solid metal guardrails)**: Strips non-opaque alpha from two-stage `txDetail` maps (`_opaque.dds`, BC1) on alpha-tested and alpha-blended materials so gMotor's `T0xT1` modulate (`base.a * detail.a`) cannot punch detail-shaped holes (e.g. `ks_nordschleife` `grail_new` guardrails with `grail_detail.dds` grunge alpha, or `sand_brd` sand borders), and applies `coverage_copy` alpha-reference remapping directly to `two_stage["base"]`.
 
 ### 30 Nov 2026
 

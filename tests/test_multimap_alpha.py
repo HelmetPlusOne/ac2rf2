@@ -298,6 +298,178 @@ class MultiMapAlphaTests(unittest.TestCase):
         }
         self.assertFalse(bake_layers.wants_bake(maps_copy))
 
+    def test_two_stage_cutout_and_blend_strip_detail_alpha_and_remap_base(self):
+        # Reproduce ks_nordschleife's grail_new (ksPerPixelMultiMap_AT, useDetail=1,
+        # ksAlphaRef=0.075) and sand_brd (needs_blend=True) where AC detail textures
+        # carry non-opaque alpha noise that gMotor's T0xT1 multiplies into pixel alpha.
+        grail_diff = _rgba(16, 16, rgb=(0.4, 0.4, 0.4), alpha=0.25)
+        grail_nm = _rgba(16, 16, rgb=(0.5, 0.5, 1.0), alpha=1.0)
+        grail_nm[:, 0, 3] = 0.0   # 6.25% true slit cutout (< 0.075)
+        grail_nm[:, 1, 3] = 0.40  # solid in AC (>= 0.075), would fail unremapped at 191/255
+        # Spatially varying detail RGB (std >= 0.01 so it stays two-stage) with alpha < 0.75
+        grail_det = _rgba(16, 16, rgb=(0.8, 0.8, 0.8), alpha=0.60)
+        grail_det[:8, :, :3] = 0.65
+        grail_det[:8, :, 3] = 0.90
+
+        sand_diff = _rgba(16, 16, rgb=(0.5, 0.45, 0.35), alpha=1.0)
+        sand_nm = _rgba(16, 16, rgb=(0.5, 0.5, 1.0), alpha=0.5)
+        sand_nm[:8, :, 3] = 1.0
+        sand_det = _rgba(16, 16, rgb=(0.7, 0.65, 0.6), alpha=0.13)
+        sand_det[:8, :, :3] = 0.85
+
+        opaque_diff = _rgba(16, 16, rgb=(0.5, 0.5, 0.5), alpha=0.5)
+        opaque_det = _rgba(16, 16, rgb=(0.7, 0.7, 0.7), alpha=0.20)
+        opaque_det[:8, :, :3] = 0.85
+
+        images = {
+            "grail.dds": grail_diff,
+            "grail_NM.dds": grail_nm,
+            "grail_detail.dds": grail_det,
+            "sand.dds": sand_diff,
+            "sand_NM.dds": sand_nm,
+            "sand_det.dds": sand_det,
+            "armco.dds": opaque_diff,
+            "metal_det.dds": opaque_det,
+        }
+
+        def fake_dds_size(path):
+            name = os.path.basename(path)
+            if name in images:
+                return (images[name].shape[1], images[name].shape[0])
+            return (16, 16)
+
+        def fake_to_rgba(path, tmp, w, h):
+            name = os.path.basename(path)
+            if name in images:
+                src = images[name]
+                if src.shape[0] == h and src.shape[1] == w:
+                    return src.copy()
+                ys = np.linspace(0, src.shape[0] - 1, h).astype(np.intp)
+                xs = np.linspace(0, src.shape[1] - 1, w).astype(np.intp)
+                return src[np.ix_(ys, xs)].copy()
+            return _rgba(w, h)
+
+        written_alphas = {}
+
+        def fake_write_dds(stem, rgb, alpha, tex_dir, tmp, texconv, keep_coverage=None):
+            fname = stem + ".dds"
+            written_alphas[fname] = None if alpha is None else np.asarray(alpha).copy()
+            h, w = rgb.shape[:2]
+            out = np.empty((h, w, 4), dtype=np.float32)
+            out[:, :, :3] = rgb
+            out[:, :, 3] = 1.0 if alpha is None else alpha
+            images[fname] = out
+            with open(os.path.join(tex_dir, fname), "wb") as fh:
+                fh.write(b"DDS ")
+            return fname
+
+        def fake_write_base(mat, det_name, tex_dir, tmp, cap, files, texconv):
+            stem = bake_layers.fit_tex_stem(mat["rf2_material"], "_base")
+            base = fake_to_rgba(os.path.join(tex_dir, mat["textures"]["txDiffuse"]), tmp, 16, 16)
+            alpha = bake_layers.blend_alpha(mat, base, tex_dir, tmp, files, 16, 16)
+            return fake_write_dds(stem, base[:, :, :3], alpha, tex_dir, tmp, texconv)
+
+        with tempfile.TemporaryDirectory() as root:
+            tex_dir = os.path.join(root, "textures")
+            os.makedirs(tex_dir)
+            for fname in list(images):
+                with open(os.path.join(tex_dir, fname), "wb") as f:
+                    f.write(b"DDS ")
+
+            mmap = {
+                "kn5": [],
+                "texture_files": {k: k for k in images},
+                "meshes": [
+                    {
+                        "mesh": "grail67",
+                        "rf2_material": "grail_new",
+                        "ac_material": "grail-new",
+                        "material_key": "grail-new",
+                        "shader": "ksPerPixelMultiMap_AT",
+                        "alpha_test": True,
+                        "transparent": False,
+                        "needs_blend": True,
+                        "render": True,
+                        "upward": 0.0,
+                        "flatness": 0.0,
+                        "props": {"ksAlphaRef": 0.075, "useDetail": 1.0},
+                        "textures": {
+                            "txDiffuse": "grail.dds",
+                            "txNormal": "grail_NM.dds",
+                            "txDetail": "grail_detail.dds",
+                        },
+                    },
+                    {
+                        "mesh": "sand_border",
+                        "rf2_material": "sand_brd",
+                        "ac_material": "sand_brd",
+                        "material_key": "sand_brd",
+                        "shader": "ksPerPixelMultiMap_AT_NMDetail",
+                        "alpha_test": False,
+                        "transparent": True,
+                        "needs_blend": True,
+                        "render": True,
+                        "upward": 1.0,
+                        "flatness": 1.0,
+                        "props": {"ksAlphaRef": 0.0, "useDetail": 1.0},
+                        "textures": {
+                            "txDiffuse": "sand.dds",
+                            "txNormal": "sand_NM.dds",
+                            "txDetail": "sand_det.dds",
+                        },
+                    },
+                    {
+                        "mesh": "armco_solid",
+                        "rf2_material": "armco",
+                        "ac_material": "armco",
+                        "material_key": "armco",
+                        "shader": "ksPerPixelMultiMap",
+                        "alpha_test": False,
+                        "transparent": False,
+                        "needs_blend": False,
+                        "render": True,
+                        "upward": 0.0,
+                        "flatness": 0.0,
+                        "props": {"ksAlphaRef": 0.0, "useDetail": 1.0},
+                        "textures": {
+                            "txDiffuse": "armco.dds",
+                            "txDetail": "metal_det.dds",
+                        },
+                    },
+                ],
+            }
+            map_path = os.path.join(root, "material_map.json")
+            with open(map_path, "w") as f:
+                json.dump(mmap, f)
+
+            with mock.patch.object(bake_layers, "dds_size", side_effect=fake_dds_size), \
+                    mock.patch.object(bake_layers, "to_rgba", side_effect=fake_to_rgba), \
+                    mock.patch.object(bake_layers, "write_dds", side_effect=fake_write_dds), \
+                    mock.patch.object(bake_layers, "write_base", side_effect=fake_write_base), \
+                    mock.patch.object(sys, "argv", ["bake_layers.py", root, "--jobs", "1"]):
+                bake_layers.main()
+
+            with open(map_path) as f:
+                out = json.load(f)
+
+            # 1. grail_new: two_stage detail is stripped to BC1 opaque (alpha=None)
+            ts_grail = out["two_stage"]["grail_new"]
+            self.assertNotEqual(ts_grail["detail"], "grail_detail.dds")
+            self.assertIsNone(written_alphas[ts_grail["detail"]])
+            # 2. grail_new: two_stage base uses the AC-19 -> 191 coverage-remapped texture
+            self.assertEqual(out["alpha_ref"]["grail_new"], bake_layers.CUTOUT_REF)
+            self.assertEqual(ts_grail["base"], out["cutout_tex"]["grail_new"])
+            remapped_a = written_alphas[ts_grail["base"]]
+            # Col 0 (0.0 < 0.075) stays cut out; col 1 (0.40 >= 0.075) is lifted >= 191/255
+            self.assertTrue(np.all(remapped_a[:, 0] < bake_layers.CUTOUT_REF / 255.0))
+            self.assertTrue(np.all(remapped_a[:, 1:] >= bake_layers.CUTOUT_REF / 255.0))
+            # 3. sand_brd (alpha-blended two-stage): detail alpha stripped to opaque
+            ts_sand = out["two_stage"]["sand_brd"]
+            self.assertNotEqual(ts_sand["detail"], "sand_det.dds")
+            self.assertIsNone(written_alphas[ts_sand["detail"]])
+            # 4. Opaque two-stage armco: detail texture left untouched
+            self.assertEqual(out["two_stage"]["armco"]["detail"], "metal_det.dds")
+
         grainy_nmdetail = {
             "shader": "ksPerPixelMultiMap_NMDetail",
             "props": {"useDetail": 1.0},

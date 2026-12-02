@@ -1340,3 +1340,30 @@ combinations, 842 kn5 files), not only on the seven built so far.
      all mip levels (64x64 and 16x16), even with `-keepcoverage 0.7490`.
 - Fixed `bake_layers.py` (`write_dds`, `prepare_base`, `even_detail`) to pass
   uncompressed BGRA8 `.dds` (`_raw/<stem>.dds`) to `texconv.exe` instead of `.tga`.
+
+## 2026-12-02: Two-stage alpha-tested guardrail holes (`ks_nordschleife` `grail_new`)
+- Investigated rusty/Swiss-cheese holes across all 344 metal guardrail meshes
+  (`grail67`, etc.) on `ks_nordschleife`:
+  1. In `ks_nordschleife.kn5`, `grail-new` uses `ksPerPixelMultiMap_AT` with
+     `useDetail=1.0`, `ksAlphaRef=0.075` (`19/255`), `txDiffuse=grail.dds`,
+     `txNormal=grail_NM.dds`, `txDetail=grail_detail.dds`.
+  2. Measured texture alpha distributions:
+     - `grail_NM.dds` (AC cutout mask): `93.7% >= 0.075`, `89.1% >= 191/255`.
+     - `grail_detail.dds` (metal grunge detail): `corr(R, A) = 0.958`,
+       `med A = 0.784`, **`33.4% < 191/255`**.
+     - `grail_new_base.dds` (written by `write_base()`): un-remapped `grail_NM.a`
+       (`89.1% >= 191/255`), while `coverage_copy()` wrote `grail_a19_grail_NM.dds`
+       (`95.2% >= 191/255`, `99.9%` solid inside AC's solid rail) which
+       `blender_stage.py` ignored because `two_stage["base"]` took precedence.
+  3. Because gMotor's two-stage shaders (`L2BUMPSPECMAPT0XT1` / `L2BUMPT0XT1`)
+     modulate all four channels (`base.rgba * detail.rgba`), multiplying
+     `grail_new_base.a * grail_detail.a` against `alpha_ref = 191` dropped
+     passing pixels from `93.7%` (AC) to **`59.5%`** (`63.4%` inside the solid
+     metal rail), punching detail-shaped holes through every guardrail. The same
+     modulation also affected alpha-blended `sand_brd` (`sand_detail2_bord2.dds`
+     had `med A = 0.133`).
+- Fixed `bake_layers.py`:
+  1. Added `opaque_detail_copy()` to strip non-opaque alpha (BC1 opaque copy)
+     from `two_stage["detail"]` on alpha-tested and alpha-blended materials.
+  2. Applied `coverage_copy()` directly to `two_stage["base"]` for alpha-tested
+     two-stage materials and updated `two_stage[k]["base"]` to the remapped copy.
