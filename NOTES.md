@@ -1367,3 +1367,35 @@ combinations, 842 kn5 files), not only on the seven built so far.
      from `two_stage["detail"]` on alpha-tested and alpha-blended materials.
   2. Applied `coverage_copy()` directly to `two_stage["base"]` for alpha-tested
      two-stage materials and updated `two_stage[k]["base"]` to the remapped copy.
+
+## 2026-12-02: Blinking white track-edge lines (`ks_nordschleife` `whiteline` vs `groove`)
+- Investigated white track-edge lines blinking between grey and white as the car
+  drives forward on `ks_nordschleife`:
+  1. Exact triangle raycasts in `ks_nordschleife.kn5` and exported GMTs showed
+     `whiteline` sits cleanly `+25 mm` above `asph_shad` (`min=+14.7 mm`,
+     `med=+25.0 mm`), with zero `LODOut` entries — ruling out asphalt Z-fighting
+     or LOD popping.
+  2. However, **133 of 139** `whiteline` GMT chunks overlap `groove` (dark
+     racing-line rubber, `groove.dds` `A=0..0.44`, `med=0.22`), which sits
+     `+8..20 mm` directly above `whiteline` across all `WhiteLine1..15` meshes
+     with bounding-sphere centers offset by 1–28 m (`WhiteLine5_p1` vs
+     `groove6_p5`: 28 m; `WhiteLine5_p2` vs `groove6_p6`: 1 m).
+  3. Because AC marks `whiteline` as `blend=1, alpha_tested=0, depth_mode=1`,
+     both `whiteline` and `groove` shipped as `Blend=True` (`0x68900023`,
+     `SRCALPHA/INVSRCALPHA`). In gMotor 2.0's transparent queue, per-chunk
+     distance sorting flips draw order as the car passes each chunk midpoint:
+     `whiteline`-before-`groove` composites grey rubber over white (`~0.67`),
+     while `groove`-before-`whiteline` overwrites with bright white (`~0.85`).
+  4. Measured `whiteline.dds` alpha distribution: `80.0%` solid (`A>0.9`),
+     `11.4%` clear (`A<0.1`), only `8.6%` 1–2 px edge AA (`mid <= 15%`), in
+     contrast to soft gradients (`groove` `77.6%`, `graffiti1` `40.6%`,
+     `gravel_rd` `18.0%`).
+- Fixed `bake_layers.py`: added `is_hard_cutout_decal()` to promote hard-edged
+  upward-facing ground decals (`clear >= 5%`, `solid >= 50%`, `mid <= 15%`, not
+  `groove`) from alpha-blended to opaque alpha-test (`alpha_test=True`,
+  `needs_blend=False`, `coverage_copy` at `128 -> 191`), locking in deterministic
+  render order (`road` -> `whiteline` -> `groove`) on every frame; also updated
+  `albedo_caps()` to exempt only blended decals (`m.get("decal") and not
+  m.get("alpha_test")`), bringing over-bright `204/255` AC road paint (`ksDiffuse
+  0.14`) into `GROUND_ALBEDO = 115/255` (matching official Joesville `STRIPES.DDS`
+  at `87..115/255`).

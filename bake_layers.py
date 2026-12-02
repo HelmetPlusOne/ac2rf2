@@ -533,7 +533,8 @@ def albedo_caps(drawn, lums, p90, cutouts):
     out = {}
     for name, m in drawn.items():
         lum = lums.get(name)
-        if not lum or m.get("two_stage") or m.get("baked") or m.get("decal") \
+        if not lum or m.get("two_stage") or m.get("baked") \
+                or (m.get("decal") and not m.get("alpha_test")) \
                 or m.get("backdrop") or m.get("under_rubber") \
                 or "groove" in m.get("ac_material", "").lower():
             continue
@@ -647,6 +648,35 @@ def opaque_detail_copy(det, tex_dir, tmp, texconv):
         return None
     stem = fit_tex_stem(os.path.splitext(det)[0], "_opaque")
     return write_dds(stem, img[:, :, :3], None, tex_dir, tmp, texconv)
+
+
+def is_hard_cutout_decal(path, tmp):
+    """Return True when a blended ground-decal texture is a hard binary cutout.
+
+    Solid painted road lines (e.g. ks_nordschleife's whiteline.dds: 80% A>0.9,
+    11.4% A<0.1, 8.6% edge AA) are often authored as alpha-blended decals in AC
+    with depth_mode=1 (DepthNoWrite). In gMotor 2.0, keeping both road lines
+    and overlapping dark rubber grooves (groove.dds) in the alpha-blended
+    transparent queue causes their draw order to flip by bounding-sphere
+    distance as the car drives forward, blinking the lines between grey and
+    white. Promoting hard-edged painted decals to the opaque alpha-test pass
+    locks in deterministic ordering (opaque road -> alpha-tested lines ->
+    blended rubber) while leaving soft gradients (groove, graffiti, dirt)
+    blended.
+    """
+    if not path or not os.path.exists(path):
+        return False
+    sz = dds_size(path)
+    if not sz:
+        return False
+    img = to_rgba(path, tmp, min(sz[0], 256), min(sz[1], 256))
+    if img is None or img.shape[2] < 4:
+        return False
+    a = img[:, :, 3]
+    clear = float((a < 0.1).mean())
+    solid = float((a > 0.9).mean())
+    mid = float(((a >= 0.1) & (a <= 0.9)).mean())
+    return clear >= 0.05 and solid >= 0.50 and mid <= 0.15
 
 
 def blend_details(mat, name, probe, tex_dir, tmp, files, size, texconv):
@@ -1398,6 +1428,45 @@ def main():
     data["baked"] = baked
     data["uv_repeat"] = repeats
     data["two_stage"] = two_stage
+
+    # Promote hard-edged painted ground decals (e.g. road edge white lines)
+    # from alpha-blended to alpha-tested so they render in the opaque pass
+    # before overlapping blended decals like racing-line rubber (groove).
+    promoted_decals = set()
+    checked_decals = set()
+    for m in data["meshes"]:
+        if (not m.get("decal") or m.get("alpha_test") or not m.get("needs_blend")
+                or not m.get("render", True) or m.get("two_stage")):
+            continue
+        if float(m.get("upward", 0.0)) <= 0.5:
+            continue
+        if "groove" in (m.get("ac_material") or "").lower():
+            continue
+        name = m["rf2_material"]
+        if name in checked_decals:
+            continue
+        checked_decals.add(name)
+        tex = m.get("baked")
+        disk = tex if tex else files.get(m["textures"].get("txDiffuse"),
+                                        m["textures"].get("txDiffuse"))
+        if not disk:
+            continue
+        if alpha_slot(m) == "txNormal":
+            raw_alpha = m["textures"].get("txNormal")
+            if not raw_alpha or raw_alpha.lower().startswith("null"):
+                continue
+            adisk = files.get(raw_alpha, raw_alpha)
+        else:
+            adisk = disk
+        if is_hard_cutout_decal(os.path.join(tex_dir, adisk), tmp):
+            promoted_decals.add(name)
+    if promoted_decals:
+        for m in data["meshes"]:
+            if m["rf2_material"] in promoted_decals:
+                m["alpha_test"] = True
+                m["needs_blend"] = False
+        print("promoted %d hard-edged ground decal(s) from blend to alpha-test: %s"
+              % (len(promoted_decals), ", ".join(sorted(promoted_decals))))
 
     # Decided from the texture that will actually ship rather than from AC's
     # ksAlphaRef, which is a figure from a different renderer: AC's 0.1 lets

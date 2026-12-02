@@ -470,6 +470,142 @@ class MultiMapAlphaTests(unittest.TestCase):
             # 4. Opaque two-stage armco: detail texture left untouched
             self.assertEqual(out["two_stage"]["armco"]["detail"], "metal_det.dds")
 
+    def test_hard_cutout_ground_decal_promoted_from_blend_to_alpha_test(self):
+        # Reproduce ks_nordschleife's whiteline (80% A=1, 12.5% A=0, 6.25% edge AA)
+        # vs groove (soft 0..0.44 gradient) and graffiti (soft 40% mid-alpha gradient).
+        wl = _rgba(16, 16, rgb=(0.95, 0.95, 0.95), alpha=1.0)
+        wl[:, :2, 3] = 0.0   # 12.5% clear border
+        wl[:, 2, 3] = 0.5    # 6.25% edge AA
+        groove = _rgba(16, 16, rgb=(0.45, 0.45, 0.45), alpha=0.25)
+        groove[:, :4, 3] = 0.0
+        graffiti = _rgba(16, 16, rgb=(0.6, 0.6, 0.6), alpha=0.0)
+        graffiti[:, :6, 3] = 0.4   # 37.5% mid-alpha gradient
+        graffiti[:, 6:8, 3] = 1.0
+
+        images = {
+            "whiteline.dds": wl,
+            "groove.dds": groove,
+            "scritte1.dds": graffiti,
+        }
+
+        def fake_dds_size(path):
+            name = os.path.basename(path)
+            if name in images:
+                return (images[name].shape[1], images[name].shape[0])
+            return (16, 16)
+
+        def fake_to_rgba(path, tmp, w, h):
+            name = os.path.basename(path)
+            if name in images:
+                src = images[name]
+                if src.shape[0] == h and src.shape[1] == w:
+                    return src.copy()
+                ys = np.linspace(0, src.shape[0] - 1, h).astype(np.intp)
+                xs = np.linspace(0, src.shape[1] - 1, w).astype(np.intp)
+                return src[np.ix_(ys, xs)].copy()
+            return _rgba(w, h)
+
+        def fake_write_dds(stem, rgb, alpha, tex_dir, tmp, texconv, keep_coverage=None):
+            fname = stem + ".dds"
+            h, w = rgb.shape[:2]
+            out = np.empty((h, w, 4), dtype=np.float32)
+            out[:, :, :3] = rgb
+            out[:, :, 3] = 1.0 if alpha is None else alpha
+            images[fname] = out
+            with open(os.path.join(tex_dir, fname), "wb") as fh:
+                fh.write(b"DDS ")
+            return fname
+
+        with tempfile.TemporaryDirectory() as root:
+            tex_dir = os.path.join(root, "textures")
+            os.makedirs(tex_dir)
+            for fname in list(images):
+                with open(os.path.join(tex_dir, fname), "wb") as f:
+                    f.write(b"DDS ")
+
+            mmap = {
+                "kn5": [],
+                "texture_files": {k: k for k in images},
+                "meshes": [
+                    {
+                        "mesh": "WhiteLine5",
+                        "rf2_material": "whiteline",
+                        "ac_material": "whiteline",
+                        "material_key": "whiteline",
+                        "shader": "ksPerPixelReflection",
+                        "decal": True,
+                        "alpha_test": False,
+                        "transparent": True,
+                        "needs_blend": True,
+                        "render": True,
+                        "upward": 1.0,
+                        "flatness": 1.0,
+                        "props": {"ksAlphaRef": 0.0},
+                        "textures": {"txDiffuse": "whiteline.dds"},
+                    },
+                    {
+                        "mesh": "groove6",
+                        "rf2_material": "groove",
+                        "ac_material": "groove",
+                        "material_key": "groove",
+                        "shader": "ksPerPixelAlpha",
+                        "decal": True,
+                        "alpha_test": False,
+                        "transparent": True,
+                        "needs_blend": True,
+                        "render": True,
+                        "upward": 1.0,
+                        "flatness": 1.0,
+                        "props": {"ksAlphaRef": 0.0},
+                        "textures": {"txDiffuse": "groove.dds"},
+                    },
+                    {
+                        "mesh": "graffiti021",
+                        "rf2_material": "graffiti1",
+                        "ac_material": "graffiti1",
+                        "material_key": "graffiti1",
+                        "shader": "ksPerPixelNM_UVMult",
+                        "decal": True,
+                        "alpha_test": False,
+                        "transparent": True,
+                        "needs_blend": True,
+                        "render": True,
+                        "upward": 1.0,
+                        "flatness": 1.0,
+                        "props": {"ksAlphaRef": 0.0},
+                        "textures": {"txDiffuse": "scritte1.dds"},
+                    },
+                ],
+            }
+            map_path = os.path.join(root, "material_map.json")
+            with open(map_path, "w") as f:
+                json.dump(mmap, f)
+
+            with mock.patch.object(bake_layers, "dds_size", side_effect=fake_dds_size), \
+                    mock.patch.object(bake_layers, "to_rgba", side_effect=fake_to_rgba), \
+                    mock.patch.object(bake_layers, "write_dds", side_effect=fake_write_dds), \
+                    mock.patch.object(sys, "argv", ["bake_layers.py", root, "--jobs", "1"]):
+                bake_layers.main()
+
+            with open(map_path) as f:
+                out = json.load(f)
+
+            by_mat = {m["rf2_material"]: m for m in out["meshes"]}
+            # Hard-edged whiteline promoted to opaque alpha-test pass and capped into albedo band
+            self.assertTrue(by_mat["whiteline"]["alpha_test"])
+            self.assertFalse(by_mat["whiteline"]["needs_blend"])
+            self.assertEqual(out["alpha_ref"]["whiteline"], bake_layers.CUTOUT_REF)
+            self.assertIn("whiteline", out["cutout_tex"])
+            self.assertIn("whiteline", out["dim_scale"])
+            self.assertLess(out["dim_scale"]["whiteline"], 0.65)
+            # Soft gradient groove and graffiti stay alpha-blended
+            self.assertFalse(by_mat["groove"]["alpha_test"])
+            self.assertTrue(by_mat["groove"]["needs_blend"])
+            self.assertNotIn("groove", out["alpha_ref"])
+            self.assertFalse(by_mat["graffiti1"]["alpha_test"])
+            self.assertTrue(by_mat["graffiti1"]["needs_blend"])
+            self.assertNotIn("graffiti1", out["alpha_ref"])
+
         grainy_nmdetail = {
             "shader": "ksPerPixelMultiMap_NMDetail",
             "props": {"useDetail": 1.0},
