@@ -571,3 +571,156 @@ def apply_face_repairs(verts, uvs, faces, normals, drop_faces=None, flip_faces=N
         else:
             out_faces.append((a, b, c))
     return out_verts, out_uvs, out_faces, out_norms
+
+
+# Stacked flat blended ground/road overlays (grooves, skid marks, cracks,
+# fallen leaves, moss). Merging them per spatial tile into one multi-material
+# GMT ordered bottom-to-top with strictly increasing lifts prevents gMotor
+# transparent sort-order flips and Z-culling as the camera approaches.
+OVERLAY_BASE_LIFT = 0.010
+OVERLAY_STACK_STEP = 0.003
+OVERLAY_MIN_UPWARD = 0.8
+
+
+def is_flat_blended_overlay(row, gradients=(), cutout=(), two_stage_used=()):
+    """Return True for rendered non-physical flat alpha-blended ground overlays."""
+    if not row or not row.get("render", True):
+        return False
+    if row.get("physical") or row.get("backdrop"):
+        return False
+    mat_name = row.get("rf2_material") or ""
+    if mat_name in two_stage_used:
+        return False
+    if row.get("alpha_test") and mat_name in cutout:
+        return False
+    use_blend = bool(
+        (row.get("needs_blend") and not row.get("alpha_test"))
+        or (mat_name in gradients)
+    )
+    if not use_blend:
+        return False
+    if float(row.get("upward", 0.0)) < OVERLAY_MIN_UPWARD:
+        return False
+    if float(row.get("lod_in", 0.0)) > 0.0 or float(row.get("lod_out", 0.0)) > 0.0:
+        return False
+    token = ("%s %s" % (row.get("mesh", ""), row.get("ac_material", ""))).lower()
+    if any(w in token for w in ("water", "river", "lake", "pond", "ocean", "stream")):
+        return False
+    return True
+
+
+def overlay_layer_priority(row):
+    """Bottom-to-top stacking rank for flat blended road/ground overlays.
+
+    Lower rank sits closer to the road and draws first; higher rank lifts
+    slightly above it and draws later so upper layers always pass Z-test.
+    """
+    token = ("%s %s" % (row.get("mesh", ""), row.get("ac_material", ""))).lower()
+    if any(w in token for w in ("groove", "rubber", "marbles")):
+        return 0
+    if any(w in token for w in ("crack", "patch", "tar", "repair")):
+        return 1
+    if any(w in token for w in ("skid", "brake", "tire", "tyre")):
+        return 2
+    if any(w in token for w in (
+        "leaf", "leaves", "moss", "debris", "dirt", "mud", "sand", "gravel", "oil"
+    )):
+        return 4
+    return 3
+
+
+def bucket_overlay_layer(verts, uvs, faces, normals, tile_size=250.0):
+    """Partition Blender-space overlay geometry into 2D horizontal grid tiles."""
+    if not faces:
+        return {}
+    inv = 1.0 / float(tile_size) if tile_size > 0.0 else 0.0
+    buckets = {}
+    for a, b, c in faces:
+        if a == b or b == c or c == a:
+            continue
+        if inv > 0.0:
+            pa, pb, pc = verts[a], verts[b], verts[c]
+            cx = (pa[0] + pb[0] + pc[0]) * (1.0 / 3.0)
+            cy = (pa[1] + pb[1] + pc[1]) * (1.0 / 3.0)
+            key = (math.floor(cx * inv), math.floor(cy * inv))
+        else:
+            key = (0, 0)
+        buckets.setdefault(key, []).append((a, b, c))
+
+    src_n = normals if normals and len(normals) == len(verts) else None
+    out = {}
+    for key, tfaces in buckets.items():
+        remap = {}
+        tv, tu, tf, tn = [], [], [], ([] if src_n is not None else None)
+        for a, b, c in tfaces:
+            tri = []
+            for vi in (a, b, c):
+                local = remap.get(vi)
+                if local is None:
+                    local = remap[vi] = len(tv)
+                    tv.append(verts[vi])
+                    tu.append(uvs[vi])
+                    if src_n is not None:
+                        tn.append(src_n[vi])
+                tri.append(local)
+            tf.append(tuple(tri))
+        out[key] = (tv, tu, tf, tn)
+    return out
+
+
+def split_overlay_tile_layers(layers, max_tris=20000, max_verts=60000, _depth=0):
+    """Recursively bisect a stacked overlay tile if it exceeds GMT index limits.
+
+    ``layers`` is a list of ``(verts, uvs, faces, normals, tag)`` tuples in
+    bottom-to-top order. Spatial bisection keeps overlapping layers together in
+    the same sub-tile GMT instead of separating them across different instances.
+    """
+    total_tris = sum(len(layer[2]) for layer in layers)
+    total_verts = sum(len(layer[0]) for layer in layers)
+    if (total_tris <= max_tris and total_verts <= max_verts) or _depth >= 6:
+        return [layers]
+
+    xs = [v[0] for layer in layers for v in layer[0]]
+    ys = [v[1] for layer in layers for v in layer[0]]
+    if not xs:
+        return [layers]
+    span_x = max(xs) - min(xs)
+    span_y = max(ys) - min(ys)
+    axis = 0 if span_x >= span_y else 1
+    mid = 0.5 * (min(xs) + max(xs)) if axis == 0 else 0.5 * (min(ys) + max(ys))
+
+    left_layers, right_layers = [], []
+    for verts, uvs, faces, normals, tag in layers:
+        src_n = normals if normals and len(normals) == len(verts) else None
+        lf, rf = [], []
+        for a, b, c in faces:
+            cent = (verts[a][axis] + verts[b][axis] + verts[c][axis]) * (1.0 / 3.0)
+            if cent <= mid:
+                lf.append((a, b, c))
+            else:
+                rf.append((a, b, c))
+        for dst, sub_faces in ((left_layers, lf), (right_layers, rf)):
+            if not sub_faces:
+                continue
+            remap = {}
+            tv, tu, tf, tn = [], [], [], ([] if src_n is not None else None)
+            for a, b, c in sub_faces:
+                tri = []
+                for vi in (a, b, c):
+                    local = remap.get(vi)
+                    if local is None:
+                        local = remap[vi] = len(tv)
+                        tv.append(verts[vi])
+                        tu.append(uvs[vi])
+                        if src_n is not None:
+                            tn.append(src_n[vi])
+                    tri.append(local)
+                tf.append(tuple(tri))
+            dst.append((tv, tu, tf, tn, tag))
+
+    if not left_layers or not right_layers:
+        return [layers]
+    return (
+        split_overlay_tile_layers(left_layers, max_tris, max_verts, _depth + 1)
+        + split_overlay_tile_layers(right_layers, max_tris, max_verts, _depth + 1)
+    )

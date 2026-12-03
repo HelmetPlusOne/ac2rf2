@@ -25,6 +25,7 @@ from kn5 import KN5, embedded_textures
 SURFACE_MAP = {
     "ROAD": "road",
     "KERB": "rmbl",
+    "CURB": "rmbl",
     "GRASS": "gras",
     "SAND": "grvl",
     "GRAVEL": "grvl",
@@ -1897,7 +1898,7 @@ CARRIED_PROPS = ("magicMult", "ksDiffuse", "ksAmbient", "ksSpecular",
                  # AC's grazing angle sheen, which rF2 has fields for and we
                  # were dropping on the floor. The road asks for a 4x boost.
                  "fresnelC", "fresnelEXP", "fresnelMaxLevel",
-                 "tarmacSpecularMultiplier", "ksAlphaRef",
+                 "tarmacSpecularMultiplier", "ksAlphaRef", "alpha",
                  "useDetail", "detailUVMultiplier")
 
 
@@ -1957,6 +1958,65 @@ class Materials:
             self.taken.add(name.lower())
             self.names[ident] = name
         return self.names[ident]
+
+
+def load_groove_mins(layout_root, track_dir=None):
+    """Read ``[GROOVE_*]`` minimum opacities from AC's ``data/groove.ini``.
+
+    Returns a dict mapping lowercased groove mesh names to their ``MIN`` alpha
+    (default 0.0 when omitted).
+    """
+    mins = {}
+    candidates = []
+    for root in (layout_root, track_dir):
+        if root:
+            p = os.path.join(root, "data", "groove.ini")
+            if p not in candidates and os.path.isfile(p):
+                candidates.append(p)
+    for path in candidates:
+        cp = configparser.ConfigParser(strict=False, interpolation=None)
+        try:
+            cp.read(path, encoding="utf-8-sig")
+        except Exception:
+            continue
+        for sec in cp.sections():
+            if not sec.upper().startswith("GROOVE_"):
+                continue
+            name = (cp.get(sec, "NAME", fallback="") or "").strip()
+            if not name:
+                continue
+            try:
+                min_v = float(cp.get(sec, "MIN", fallback="0"))
+            except ValueError:
+                min_v = 0.0
+            mins.setdefault(name.casefold(), min_v)
+    return mins
+
+
+def is_invisible_alpha_material(mat, mesh_name="", groove_mins=None):
+    """Return True for AC ``ksPerPixelAlpha`` meshes authored at ``alpha == 0``.
+
+    Tracks such as ``90sgdsp_imosenotaki`` ship secondary dynamic rubber groove
+    meshes (e.g. ``GROOVE1`` with ``alpha=0.0`` and ``groove.ini`` ``MIN=0``)
+    coplanar with an active groove mesh (``DARKGROOVE``). Exporting an ``alpha=0``
+    mesh at full texture alpha causes Z-fighting and brightness flicker across
+    the road.
+    """
+    if (getattr(mat, "shader", None) or "").lower() != "ksperpixelalpha":
+        return False
+    props = getattr(mat, "props", None) or {}
+    if "alpha" not in props:
+        return False
+    try:
+        alpha_val = float(props["alpha"])
+    except (TypeError, ValueError):
+        return False
+    if alpha_val > 0.001:
+        return False
+    if groove_mins and mesh_name:
+        if groove_mins.get(mesh_name.casefold(), 0.0) > 0.01:
+            return False
+    return True
 
 
 def node_is_renderable(node):
@@ -2086,8 +2146,10 @@ def main():
     shader_rules = csp_shader_replacements(
         track_dir, args.ac_root, layout_root=layout_root
     )
+    groove_mins = load_groove_mins(layout_root, track_dir)
     csp_hidden_count = 0
     csp_anim_hidden_count = 0
+    zero_alpha_hidden_count = 0
     csp_shader_count = 0
 
     variants = OrderedDict()
@@ -2132,11 +2194,14 @@ def main():
                 or any(rx.match(mat.name) for rx in hidden_mat_rx)
             )
             csp_anim_hidden = _node_or_ancestor_matches(n, anim_move_rx)
+            zero_alpha_hidden = is_invisible_alpha_material(mat, n.name, groove_mins)
             base_render = node_is_renderable(n)
             if base_render and csp_hidden:
                 csp_hidden_count += 1
             elif base_render and csp_anim_hidden:
                 csp_anim_hidden_count += 1
+            elif base_render and zero_alpha_hidden:
+                zero_alpha_hidden_count += 1
             mesh_rows.append({
                 "mesh": n.name,
                 # Which mesh this is: its file (index into "kn5") and its
@@ -2159,7 +2224,8 @@ def main():
                 "rf2_material": rf2_mat,
                 "tris": n.index_count // 3,
                 "transparent": bool(mat.blend),
-                "render": base_render and not csp_hidden and not csp_anim_hidden,
+                "render": (base_render and not csp_hidden
+                           and not csp_anim_hidden and not zero_alpha_hidden),
                 "alpha_test": bool(mat.alpha_tested),
                 # AC's per-mesh flag; the scene file makes these shadow casters.
                 "cast_shadows": eff_cast_shadows,
@@ -2167,7 +2233,8 @@ def main():
                 # decal laid onto another surface -- the racing line rubber,
                 # the sand trap borders. Coplanar with what they sit on, so
                 # they need lifting off it or the two fight over every pixel.
-                "decal": bool(mat.depth_mode),
+                # Active groove.ini overlays also lift cleanly even if depth_mode=0.
+                "decal": bool(mat.depth_mode) or (n.name.casefold() in groove_mins),
                 # Big and see-through is a painted backdrop -- unless AC lays
                 # it onto another surface. The racing line rubber follows the
                 # whole lap, so its radius is as big as any tree line: Spa's
@@ -2210,6 +2277,8 @@ def main():
     if csp_anim_hidden_count:
         print("csp animated: hid %d MOVE_ALONG staged actor mesh(es) via ext_config.ini [ANIMATED]"
               % csp_anim_hidden_count)
+    if zero_alpha_hidden_count:
+        print("zero alpha: hid %d ksPerPixelAlpha mesh(es) with alpha=0" % zero_alpha_hidden_count)
     if csp_shader_count:
         print("csp shader: %d mesh(es) updated via ext_config.ini [SHADER_REPLACEMENT]" % csp_shader_count)
 

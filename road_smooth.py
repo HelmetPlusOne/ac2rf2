@@ -150,7 +150,11 @@ def _is_road_gmt(row, by_id, by_name, gmt_path):
         return False
     cur = by_id.get(row["id"]) if row.get("id") else by_name.get(row.get("mesh"))
     if cur is not None:
-        return str(cur.get("rf2_material", "")).lower().startswith("road_")
+        if not str(cur.get("rf2_material", "")).lower().startswith("road_"):
+            return False
+        if "upward" in cur and float(cur["upward"]) < 0.5:
+            return False
+        return True
     # Fallback: read material name from rF2 GMT header.
     try:
         with open(gmt_path, "rb") as f:
@@ -167,60 +171,131 @@ def _is_road_gmt(row, by_id, by_name, gmt_path):
     return False
 
 
-def smooth_staged_road_gmts(gmt_dir, exported, mdata=None, sigma=DEFAULT_SIGMA):
-    """Smooth all staged physical road rF2 GMTs in ``gmt_dir`` in place.
+def _read_rf2_gmt_geom(path):
+    """Return ``(raw, voff, vcount, pos_f64, tris_i64)`` for an rF2 v2.52 GMT."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    if not gmt_dedup.is_rf2_gmt(raw) or len(raw) < gmt_dedup.RF2_HEADER_SIZE:
+        return None
+    (vcount, voff_rel, tcount, toff_rel,
+     _nm, _mo, _nf, _fo, _nn, _no, _bc, _bo) = struct.unpack_from("<12I", raw, 0x13C)
+    if vcount == 0 or tcount < 3:
+        return None
+    voff = voff_rel + 4
+    toff = toff_rel + 4
+    verts_f32 = np.frombuffer(
+        raw, dtype="<f4", count=vcount * (gmt_dedup.RF2_VERTEX_SIZE // 4), offset=voff
+    ).reshape(vcount, gmt_dedup.RF2_VERTEX_SIZE // 4)
+    pos = verts_f32[:, :3].astype(np.float64)
+    tris = np.frombuffer(raw, dtype="<u2", count=tcount, offset=toff).reshape(-1, 3).astype(np.int64)
+    valid_t = (tris[:, 0] < vcount) & (tris[:, 1] < vcount) & (tris[:, 2] < vcount)
+    tris = tris[valid_t]
+    if len(tris) == 0:
+        return None
+    return raw, voff, vcount, pos, tris
 
-    Welds all physical ``road_*`` meshes together so inter-chunk boundaries stay
-    seamless, updates vertex Y coordinates and GMT bounding-box Y extents in the
-    staged rF2 GMTs.
-    """
-    if sigma <= 0.0:
+
+def _visual_ground_overlaps(visible_records, gmt_dir, exported, by_id, by_name,
+                            cell=1.5, max_dy=0.15, min_frac=0.05):
+    """Return indices into ``visible_records`` that overlap unsmoothed visual ground."""
+    if not visible_records:
+        return set()
+    all_p = np.vstack([rec[3] for rec in visible_records])
+    pad = cell + 0.5
+    vx0, vy0, vz0 = all_p.min(axis=0) - np.array([pad, max_dy + 0.5, pad])
+    vx1, vy1, vz1 = all_p.max(axis=0) + np.array([pad, max_dy + 0.5, pad])
+
+    vis_cells = {}
+    for row in exported:
+        if row.get("physical") or not row.get("render", True) or row.get("timing"):
+            continue
+        cur = by_id.get(row["id"]) if row.get("id") else by_name.get(row.get("mesh"))
+        if cur is not None:
+            if (cur.get("decal") or cur.get("needs_blend")
+                    or cur.get("alpha_test") or cur.get("backdrop")):
+                continue
+            if "upward" in cur and float(cur["upward"]) < 0.5:
+                continue
+        path = os.path.join(gmt_dir, row["gmt"])
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "rb") as f:
+                head = f.read(gmt_dedup.RF2_HEADER_SIZE)
+        except OSError:
+            continue
+        if len(head) < 0x0E0 or not gmt_dedup.is_rf2_gmt(head):
+            continue
+        bmin = struct.unpack_from("<3f", head, 0x0C8)
+        bmax = struct.unpack_from("<3f", head, 0x0D4)
+        bx0, bx1 = min(bmin[0], bmax[0]), max(bmin[0], bmax[0])
+        by0, by1 = min(bmin[1], bmax[1]), max(bmin[1], bmax[1])
+        bz0, bz1 = min(bmin[2], bmax[2]), max(bmin[2], bmax[2])
+        if bx1 < vx0 or bx0 > vx1 or by1 < vy0 or by0 > vy1 or bz1 < vz0 or bz0 > vz1:
+            continue
+        geom = _read_rf2_gmt_geom(path)
+        if geom is None:
+            continue
+        pos = geom[3]
+        inv_c = 1.0 / cell
+        gx = np.floor(pos[:, 0] * inv_c).astype(np.int64)
+        gz = np.floor(pos[:, 2] * inv_c).astype(np.int64)
+        for i in range(len(pos)):
+            key = (int(gx[i]), int(gz[i]))
+            vis_cells.setdefault(key, []).append((pos[i, 0], pos[i, 1], pos[i, 2]))
+
+    if not vis_cells:
+        return set()
+    vis_arrays = {k: np.asarray(v, dtype=np.float64) for k, v in vis_cells.items()}
+    cell_sq = cell * cell
+    inv_c = 1.0 / cell
+    skip = set()
+    for ri, rec in enumerate(visible_records):
+        pos = rec[3]
+        if len(pos) == 0:
+            continue
+        step = max(1, len(pos) // 400)
+        sample = pos[::step]
+        hits = 0
+        for p in sample:
+            cx = int(np.floor(p[0] * inv_c))
+            cz = int(np.floor(p[2] * inv_c))
+            found = False
+            for ox in (-1, 0, 1):
+                for oz in (-1, 0, 1):
+                    arr = vis_arrays.get((cx + ox, cz + oz))
+                    if arr is None:
+                        continue
+                    dx = arr[:, 0] - p[0]
+                    dz = arr[:, 2] - p[2]
+                    dy = np.abs(arr[:, 1] - p[1])
+                    if np.any((dx * dx + dz * dz <= cell_sq) & (dy <= max_dy)):
+                        found = True
+                        break
+                if found:
+                    break
+            if found:
+                hits += 1
+        if hits / float(len(sample)) >= min_frac:
+            skip.add(ri)
+    return skip
+
+
+def _smooth_record_group(records, sigma):
+    if not records:
         return {"meshes": 0, "verts": 0, "smoothed": 0, "dy_rms_mm": 0.0, "dy_max_mm": 0.0}
-
-    meshes_meta = (mdata or {}).get("meshes", [])
-    by_name = {m["mesh"]: m for m in meshes_meta}
-    by_id = {m["id"]: m for m in meshes_meta if "id" in m}
-
-    records = []
     all_pos = []
     all_tris = []
     v_offset = 0
-
-    for row in exported:
-        path = os.path.join(gmt_dir, row["gmt"])
-        if not os.path.isfile(path) or not _is_road_gmt(row, by_id, by_name, path):
-            continue
-        with open(path, "rb") as f:
-            raw = f.read()
-        if not gmt_dedup.is_rf2_gmt(raw) or len(raw) < gmt_dedup.RF2_HEADER_SIZE:
-            continue
-        (vcount, voff_rel, tcount, toff_rel,
-         _nm, _mo, _nf, _fo, _nn, _no, _bc, _bo) = struct.unpack_from("<12I", raw, 0x13C)
-        if vcount == 0 or tcount < 3:
-            continue
-        voff = voff_rel + 4
-        toff = toff_rel + 4
-        verts_f32 = np.frombuffer(
-            raw, dtype="<f4", count=vcount * (gmt_dedup.RF2_VERTEX_SIZE // 4), offset=voff
-        ).reshape(vcount, gmt_dedup.RF2_VERTEX_SIZE // 4)
-        pos = verts_f32[:, :3].astype(np.float64)
-        tris = np.frombuffer(raw, dtype="<u2", count=tcount, offset=toff).reshape(-1, 3).astype(np.int64)
-        valid_t = (tris[:, 0] < vcount) & (tris[:, 1] < vcount) & (tris[:, 2] < vcount)
-        tris = tris[valid_t]
-        if len(tris) == 0:
-            continue
-
-        records.append((path, raw, voff, vcount, v_offset))
+    offsets = []
+    for _path, _raw, _voff, pos, tris in records:
+        offsets.append(v_offset)
         all_pos.append(pos)
         all_tris.append(tris + v_offset)
-        v_offset += vcount
-
-    if not records:
-        return {"meshes": 0, "verts": 0, "smoothed": 0, "dy_rms_mm": 0.0, "dy_max_mm": 0.0}
+        v_offset += len(pos)
 
     P = np.vstack(all_pos)
     T = np.vstack(all_tris)
-    # Weld vertices within 1 mm across all road chunks so seams move identically.
     q = np.rint(P * 1000.0).astype(np.int64)
     _, u_idx, inv = np.unique(q, axis=0, return_index=True, return_inverse=True)
     welded_pos = P[u_idx]
@@ -230,14 +305,14 @@ def smooth_staged_road_gmts(gmt_dir, exported, mdata=None, sigma=DEFAULT_SIGMA):
     new_y_all = smoothed_welded[inv, 1].astype(np.float32)
 
     stride = gmt_dedup.RF2_VERTEX_SIZE
-    for path, raw, voff, vcount, start in records:
+    for (path, raw, voff, pos, _tris), start in zip(records, offsets):
+        vcount = len(pos)
         buf = bytearray(raw)
         ys = new_y_all[start:start + vcount]
         view = np.frombuffer(buf, dtype="<f4", count=vcount * (stride // 4), offset=voff).reshape(
             vcount, stride // 4
         )
         view[:, 1] = ys
-        # Update rF2 GMT bounding-box Y extents (bbox_min at 0x0C8, bbox_max at 0x0D4).
         bmin = list(struct.unpack_from("<3f", buf, 0x0C8))
         bmax = list(struct.unpack_from("<3f", buf, 0x0D4))
         bmin[1] = float(ys.min())
@@ -249,3 +324,60 @@ def smooth_staged_road_gmts(gmt_dir, exported, mdata=None, sigma=DEFAULT_SIGMA):
 
     stats["meshes"] = len(records)
     return stats
+
+
+def smooth_staged_road_gmts(gmt_dir, exported, mdata=None, sigma=DEFAULT_SIGMA):
+    """Smooth all staged physical road rF2 GMTs in ``gmt_dir`` in place.
+
+    Welds physical ``road_*`` meshes together so inter-chunk boundaries stay
+    seamless, updates vertex Y coordinates and GMT bounding-box Y extents in the
+    staged rF2 GMTs. Invisible physics roads (``render=False``) are smoothed
+    separately from rendered roads, and rendered physical road meshes that
+    overlap unsmoothed opaque non-physical road surfaces are skipped so they
+    never plunge through the visual road and Z-fight.
+    """
+    if sigma <= 0.0:
+        return {"meshes": 0, "verts": 0, "smoothed": 0, "dy_rms_mm": 0.0, "dy_max_mm": 0.0}
+
+    meshes_meta = (mdata or {}).get("meshes", [])
+    by_name = {m["mesh"]: m for m in meshes_meta}
+    by_id = {m["id"]: m for m in meshes_meta if "id" in m}
+
+    invisible_records = []
+    visible_records = []
+
+    for row in exported:
+        path = os.path.join(gmt_dir, row["gmt"])
+        if not os.path.isfile(path) or not _is_road_gmt(row, by_id, by_name, path):
+            continue
+        geom = _read_rf2_gmt_geom(path)
+        if geom is None:
+            continue
+        raw, voff, _vcount, pos, tris = geom
+        rec = (path, raw, voff, pos, tris)
+        if row.get("render", True):
+            visible_records.append(rec)
+        else:
+            invisible_records.append(rec)
+
+    if visible_records:
+        skip = _visual_ground_overlaps(visible_records, gmt_dir, exported, by_id, by_name)
+        if skip:
+            visible_records = [r for i, r in enumerate(visible_records) if i not in skip]
+
+    st_inv = _smooth_record_group(invisible_records, sigma)
+    st_vis = _smooth_record_group(visible_records, sigma)
+    tot_verts = st_inv["verts"] + st_vis["verts"]
+    tot_smoothed = st_inv["smoothed"] + st_vis["smoothed"]
+    tot_meshes = st_inv["meshes"] + st_vis["meshes"]
+    rms_sq = (
+        (st_inv["dy_rms_mm"] ** 2) * st_inv["verts"]
+        + (st_vis["dy_rms_mm"] ** 2) * st_vis["verts"]
+    )
+    return {
+        "meshes": tot_meshes,
+        "verts": tot_verts,
+        "smoothed": tot_smoothed,
+        "dy_rms_mm": float(np.sqrt(rms_sq / tot_verts)) if tot_verts else 0.0,
+        "dy_max_mm": max(st_inv["dy_max_mm"], st_vis["dy_max_mm"]),
+    }

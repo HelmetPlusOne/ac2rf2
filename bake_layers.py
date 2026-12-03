@@ -570,6 +570,48 @@ def dim_copy(disk, scale, tex_dir, tmp, texconv):
                      tex_dir, tmp, texconv)
 
 
+def ksperpixel_alpha_scale(row):
+    """Return AC's ``ksPerPixelAlpha`` material ``alpha`` scalar when in (0, 1).
+
+    AC's ``ksPerPixelAlpha`` shader multiplies texture alpha by the material's
+    ``alpha`` property (e.g. ``0.30`` for ``DARKGROOVE``, ``0.40..0.80`` for
+    ``SKIDS_SUB*``). rF2 has no per-material alpha multiplier on ``L2DiffuseT0``,
+    so baking that factor into a BC3 texture copy reproduces AC's opacity.
+    """
+    if not row or not row.get("render", True):
+        return None
+    if (row.get("shader") or "").lower() != "ksperpixelalpha":
+        return None
+    if row.get("alpha_test") or row.get("baked") or row.get("two_stage"):
+        return None
+    props = row.get("props") or {}
+    if "alpha" not in props:
+        return None
+    try:
+        val = float(props["alpha"])
+    except (TypeError, ValueError):
+        return None
+    if not (0.001 < val < 0.99):
+        return None
+    return round(val, 4)
+
+
+def alpha_scale_copy(disk, alpha_scale, tex_dir, tmp, texconv, rgb_scale=1.0):
+    """Copy a diffuse texture with its alpha scaled by ``alpha_scale``."""
+    path = os.path.join(tex_dir, disk)
+    sz = dds_size(path)
+    img = to_rgba(path, tmp, sz[0], sz[1]) if sz else None
+    if img is None:
+        return None
+    scaled_a = np.clip(img[:, :, 3] * float(alpha_scale), 0.0, 1.0)
+    rgb = np.clip(img[:, :, :3] * float(rgb_scale), 0.0, 1.0)
+    suffix = "_al%02d" % int(round(float(alpha_scale) * 100))
+    if abs(float(rgb_scale) - 1.0) > 1e-3:
+        suffix += "_d%02d" % int(round(float(rgb_scale) * 100))
+    stem = fit_tex_stem(os.path.splitext(disk)[0], suffix)
+    return write_dds(stem, rgb, scaled_a, tex_dir, tmp, texconv)
+
+
 def alpha_slot(mat):
     """AC texture slot carrying transparency/cut-out alpha for this shader.
 
@@ -1737,12 +1779,50 @@ def main():
                     old_path = os.path.join(tex_dir, old_base)
                     if os.path.exists(old_path):
                         os.remove(old_path)
+    # Scale diffuse alpha for AC ksPerPixelAlpha materials authored with
+    # 0 < alpha < 1 (e.g. DARKGROOVE alpha=0.30, SKIDS alpha=0.40..0.80).
+    alpha_scales = {}
+    for k, m in sorted(drawn.items()):
+        if k in hard:
+            continue
+        ascale = ksperpixel_alpha_scale(m)
+        if ascale is not None:
+            alpha_scales[k] = ascale
+
+    data["alpha_tex"] = {}
+    alpha_made = {}
+
+    def alpha_key(k, ascale):
+        tx = drawn[k]["textures"].get("txDiffuse")
+        disk = files.get(tx, tx) if tx else None
+        if not disk or not os.path.exists(os.path.join(tex_dir, disk)):
+            return None
+        return (disk, ascale, dim.get(k, 1.0))
+
+    wanted_alpha = list(dict.fromkeys(
+        key for key in (alpha_key(k, s) for k, s in sorted(alpha_scales.items())) if key))
+    if wanted_alpha:
+        alpha_copies = dict(zip(wanted_alpha, ordered_map(
+            lambda key, t: alpha_scale_copy(
+                key[0], key[1], tex_dir, t, args.texconv, rgb_scale=key[2]),
+            wanted_alpha, args.jobs, tmp)))
+        for k, ascale in sorted(alpha_scales.items()):
+            key = alpha_key(k, ascale)
+            if key is None:
+                continue
+            if key not in alpha_made:
+                alpha_made[key] = alpha_copies[key]
+            if alpha_made[key]:
+                data["alpha_tex"][k] = alpha_made[key]
+        print("ksPerPixelAlpha opacity baked: %d materials, %d copies"
+              % (len(data["alpha_tex"]), len([v for v in alpha_made.values() if v])))
+
     # The rest of the over-bright materials: a darkened copy of their diffuse.
     data["dim_tex"] = {}
     dimmed = {}
 
     def dim_key(k, scale):
-        if k in hard:
+        if k in hard or k in data["alpha_tex"]:
             return None
         tx = drawn[k]["textures"].get("txDiffuse")
         disk = files.get(tx, tx) if tx else None

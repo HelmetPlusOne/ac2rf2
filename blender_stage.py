@@ -204,6 +204,7 @@ def sanitize(name):
 # 65535 of them. Anything past ~21845 triangles takes the exporter down with an
 # access violation rather than an error, so split before handing it over.
 MAX_TRIS = 20000
+OVERLAY_TILE_SIZE = 250.0
 
 # What one export costs beyond its triangles, in triangles: 0.1 s of fixed
 # cost at 1.5 s per 10k triangles (see the shard split in main).
@@ -419,6 +420,100 @@ def build_mesh(geom, matrix, name, material, template_empty, template_ob, coll,
     return empty, ob
 
 
+def build_overlay_stack_mesh(layers, name, template_empty, template_ob, coll,
+                             smooth_normals=False):
+    """Build one rF2 empty with bottom-to-top child meshes for stacked overlays.
+
+    Each item in ``layers`` is ``(verts, uvs, faces, normals, material)`` where
+    ``verts`` are already transformed to Blender space, winding-corrected, and
+    lifted to their staggered layer height, and ``uvs`` are already scaled and
+    V-flipped. ``io_rf2_gmt_release`` writes one GMT sub-mesh per child mesh
+    object under the empty (using each child's ``materials[0]``), preserving
+    exact bottom-to-top order inside one GMT with one bounding center.
+    """
+    empty = template_empty.copy()
+    empty.name = name
+    empty["File_Name"] = name
+    coll.objects.link(empty)
+    empty.matrix_world = Matrix.Identity(4)
+    empty.rFactor = "2B"
+
+    all_verts = []
+    child_obs = []
+    mat_list = []
+    total_tris = 0
+
+    for li, (verts, uvs, faces, normals, mat) in enumerate(layers):
+        if not faces or not verts:
+            continue
+        clean_faces = []
+        seen_tris = set()
+        for a, b, c in faces:
+            if a == b or b == c or c == a:
+                continue
+            key = tuple(sorted((a, b, c)))
+            if key in seen_tris:
+                continue
+            seen_tris.add(key)
+            clean_faces.append((a, b, c))
+        if not clean_faces:
+            continue
+
+        me = template_ob.data.copy()
+        me.clear_geometry()
+        me.from_pydata(verts, [], clean_faces)
+        me.validate(verbose=False)
+        if normals and len(normals) == len(me.vertices):
+            if smooth_normals:
+                me.polygons.foreach_set("use_smooth", [True] * len(me.polygons))
+            me.use_auto_smooth = True
+            me.normals_split_custom_set_from_vertices(normals)
+
+        nloops = len(me.loops)
+        lv = [0] * nloops
+        me.loops.foreach_get("vertex_index", lv)
+        uvflat = [0.0] * (nloops * 2)
+        for i, vi in enumerate(lv):
+            u, v = uvs[vi]
+            uvflat[i * 2] = u
+            uvflat[i * 2 + 1] = v
+        for uv_name in ("UV_A", "UV_B", "UV_C", "UV_D"):
+            me.uv_layers.new(name=uv_name).data.foreach_set("uv", uvflat)
+        white = [1.0] * (nloops * 4)
+        for col_name in ("Diffuse Color", "Diffuse Alpha",
+                         "Specular Color", "Specular Alpha"):
+            layer = me.color_attributes.new(name=col_name, domain="CORNER",
+                                            type="BYTE_COLOR")
+            layer.data.foreach_set("color", white)
+        me["Normals"] = 0
+        me.materials.clear()
+        me.materials.append(mat)
+        cname = "%s_l%02d" % (name, li)
+        me.name = cname
+
+        ob = template_ob.copy()
+        ob.data = me
+        ob.name = cname
+        coll.objects.link(ob)
+        ob.parent = empty
+        ob.matrix_parent_inverse = Matrix.Identity(4)
+        ob.matrix_local = Matrix.Identity(4)
+        ob.rFactor = "2B"
+        child_obs.append(ob)
+        mat_list.append(mat)
+        all_verts.extend(verts)
+        total_tris += len(clean_faces)
+
+    rad = mesh_radius(all_verts)
+    reach = DRAW_RANGE + rad
+    for o in (empty, *child_obs):
+        try:
+            o.LOD_In, o.LOD_Out = 0.0, reach
+        except Exception:
+            o["LOD_In"], o["LOD_Out"] = 0.0, reach
+    return empty, child_obs, mat_list, total_tris, round(rad, 2)
+
+
 def mesh_radius(verts):
     """Half the diagonal of the vertices' bounding box."""
     if not verts:
@@ -577,6 +672,9 @@ def main():
     # ksAlphaRef. Absent means the alpha is not a cut-out mask and the
     # material draws whole.
     cutout = data.get("alpha_ref", {})
+    # Flat ground decals whose alpha_test texture was classified as a soft
+    # gradient by bake_layers: blend them instead of leaving them opaque.
+    gradients = set(data.get("gradients", ()))
     # Measured in bake_layers on the shipping textures.
     albedo = data.get("albedo_lum", {})
     albedo_p90 = data.get("albedo_p90", {})
@@ -587,6 +685,9 @@ def main():
     # (bake_layers.albedo_caps); the material figures barely move rF2.
     dim_tex = data.get("dim_tex", {})
     dim_scale = data.get("dim_scale", {})
+    # ksPerPixelAlpha materials with 0 < alpha < 1 carry their scaled opacity in
+    # a BC3 texture copy produced by bake_layers.
+    alpha_tex = data.get("alpha_tex", {})
     alpha_ref_names = set(cutout)
     rubber_tex = data.get("rubber_tex", {})
     counts = {"two stage": 0, "bump": 0, "plain": 0}
@@ -606,8 +707,9 @@ def main():
         # a baked multilayer composite replaces the near blank base
         diffuse = row.get("baked") or row["textures"].get("txDiffuse")
         # A cut-out samples its own copy, whose mips hold its threshold, and
-        # the rubber its more opaque grey one.
-        diffuse = cutout_tex.get(name) or dim_tex.get(name) or diffuse
+        # ksPerPixelAlpha / over-bright materials sample their scaled copies.
+        diffuse = (cutout_tex.get(name) or alpha_tex.get(name)
+                   or dim_tex.get(name) or diffuse)
         nm = ac_texture(row, "txNormal")
         # A normal map for the detail: AC's own if it ships one, otherwise the
         # one bake_layers derives from the grain for ground AC leaves flat.
@@ -616,6 +718,11 @@ def main():
         maps = ac_texture(row, "txMaps")
         two = row.get("two_stage") if two_stage_mat is not None else None
 
+        is_cutout = bool(row.get("alpha_test") and name in cutout)
+        use_blend = bool(
+            (row.get("needs_blend") and not row.get("alpha_test"))
+            or (name in gradients and not row.get("backdrop"))
+        )
         # Pick the shader, then fill every stage it declares. A stage left
         # empty makes the exporter write the slot's own name where a filename
         # belongs, and rF2 fails the entire scene over it.
@@ -647,8 +754,8 @@ def main():
                       "sSpec": maps or two.get("spec") or FLAT_SPEC,
                       "sBump": bump or FLAT_NM}
         elif (diffuse and bump_mat is not None
-                and (row.get("alpha_test")
-                     or (nm and not row.get("needs_blend")))):
+                and (is_cutout
+                     or (nm and not use_blend and not row.get("needs_blend")))):
             # Cut-outs have to come here even without a normal map. L2DIFFUSET0
             # has no alpha test in it, so the threshold we write is never
             # consulted and the quad draws whole -- the green squares behind
@@ -841,10 +948,10 @@ def main():
             mat.CarBody = True          # an attribute; the key is ignored
         except Exception:
             mat["Flag_0x00002000"] = 1
-        if row.get("needs_blend") and not row.get("alpha_test"):
+        if use_blend:
             mat["Blend"] = 1
             mat["Flag_0x00000020"] = 1
-        if row.get("alpha_test") and name in cutout:
+        if is_cutout:
             # Opaque, with the threshold alone doing the cutting -- which is
             # how rF2 ships every cut-out it has. 73 of the 75 materials in
             # Joesville and Loch Drummond carry One/Zero, trees, crowds,
@@ -855,7 +962,7 @@ def main():
             # One/Zero because Blend_Source_List set as a custom key is
             # ignored. So the one thing that was ever wrong was the number.
             alpha_ref[name] = cutout[name]
-        elif row.get("needs_blend") and not row.get("alpha_test"):
+        elif use_blend:
             mat["Blend_Source_List"] = 4
             mat["Blend_Destination_List"] = 5
 
@@ -944,6 +1051,13 @@ def main():
     coarsen_meshes = 0
     coarsen_before = 0
     coarsen_after = 0
+    overlay_row_count = sum(
+        1 for r in data["meshes"]
+        if mesh_coarsen.is_flat_blended_overlay(r, gradients, cutout, two_stage_used)
+    )
+    merge_overlays = (overlay_row_count >= 2) and (not limit)
+    overlay_tiles = {}
+    overlay_merged_layers = 0
 
     for fi, path in enumerate(data["kn5"]):
         k = KN5(path, geometry=True, placement=data.get("placements", {}).get(path))
@@ -973,7 +1087,17 @@ def main():
                 n = "%s_%d" % (name, i)
             used_names.add(n)
             seq += 1
-            if shards > 1:
+            is_ovl = (
+                merge_overlays
+                and mesh_coarsen.is_flat_blended_overlay(
+                    row, gradients, cutout, two_stage_used
+                )
+            )
+            if is_ovl:
+                if shard != 0:
+                    done += 1
+                    continue
+            elif shards > 1:
                 owner = load.index(min(load))
                 load[owner] += node.index_count // 3 + SHARD_MESH_COST
                 if owner != shard:
@@ -982,7 +1106,7 @@ def main():
 
             matrix = AC_TO_RF2 @ world_matrix(node)
             has_repairs = bool(row.get("drop_faces") or row.get("flip_faces"))
-            if has_repairs or coarsening > 0.0:
+            if is_ovl or has_repairs or coarsening > 0.0:
                 idx = node.indices
                 ntri = node.index_count // 3
                 raw_verts = [tuple(v) for v in node.verts]
@@ -1036,6 +1160,29 @@ def main():
                             coarsen_before += ntri
                             coarsen_after += len(c_faces)
                             coarsened = True
+                if is_ovl:
+                    w_verts = [tuple(matrix @ Vector(v)) for v in c_verts]
+                    if c_norms:
+                        nmat = matrix.to_3x3().inverted_safe().transposed()
+                        w_norms = [tuple((nmat @ Vector(vn)).normalized()) for vn in c_norms]
+                    else:
+                        w_norms = None
+                    w_faces = ([tuple(reversed(f)) for f in c_faces]
+                               if matrix.determinant() < 0 else c_faces)
+                    uv_rep = float(row.get("uv_repeat", 1.0))
+                    w_uvs = [(u * uv_rep, (1.0 - v) * uv_rep) for u, v in c_uvs]
+                    tiles = mesh_coarsen.bucket_overlay_layer(
+                        w_verts, w_uvs, w_faces, w_norms, tile_size=OVERLAY_TILE_SIZE
+                    )
+                    prio = mesh_coarsen.overlay_layer_priority(row)
+                    mat_obj = materials[row["rf2_material"]]
+                    for tkey, tgeom in tiles.items():
+                        overlay_tiles.setdefault(tkey, []).append(
+                            (prio, seq, mat_obj, tgeom)
+                        )
+                    overlay_merged_layers += 1
+                    done += 1
+                    continue
                 if has_repairs or coarsened:
                     parts = list(split_geom(c_verts, c_uvs, c_faces, c_norms))
                 else:
@@ -1110,7 +1257,8 @@ def main():
                             "render": row.get("render", True),
                             "lod_in": row.get("lod_in", 0.0),
                             "lod_out": row.get("lod_out", 0.0),
-                            "blend": row.get("needs_blend", False),
+                            "blend": bool(row.get("needs_blend", False)
+                                          or row["rf2_material"] in gradients),
                             "radius": row.get("radius", 0.0),
                             "tris": len(geom[2]) if (coarsening > 0.0 or has_repairs) else row["tris"],
                         })
@@ -1149,6 +1297,99 @@ def main():
         gc.collect()
         if limit and count >= limit:
             break
+
+    # Export stacked flat blended road/ground overlays merged per spatial tile
+    # in bottom-to-top order with staggered lifts so rF2 cannot reorder them.
+    ovl_seq = seq + 1
+    ovl_exported = 0
+    if overlay_tiles and shard == 0:
+        ovl_idx = 0
+        for tkey in sorted(overlay_tiles):
+            entries = sorted(overlay_tiles[tkey], key=lambda item: (item[0], item[1]))
+            grouped = []
+            by_mat = {}
+            for _prio, _s, mat_obj, (tv, tu, tf, tn) in entries:
+                slot = by_mat.get(mat_obj.name)
+                if slot is None:
+                    slot = [mat_obj, list(tv), list(tu), list(tf),
+                            (list(tn) if tn is not None else None)]
+                    by_mat[mat_obj.name] = slot
+                    grouped.append(slot)
+                else:
+                    vbase = len(slot[1])
+                    slot[1].extend(tv)
+                    slot[2].extend(tu)
+                    slot[3].extend((vbase + a, vbase + b, vbase + c) for a, b, c in tf)
+                    if slot[4] is not None:
+                        if tn is not None and len(tn) == len(tv):
+                            slot[4].extend(tn)
+                        else:
+                            slot[4].extend([(0.0, 0.0, 1.0)] * len(tv))
+                    elif tn is not None:
+                        slot[4] = [(0.0, 0.0, 1.0)] * vbase + list(tn)
+            lifted_layers = []
+            for li, (mat_obj, tv, tu, tf, tn) in enumerate(grouped):
+                lift_amt = (mesh_coarsen.OVERLAY_BASE_LIFT
+                            + li * mesh_coarsen.OVERLAY_STACK_STEP)
+                lv = lift_off_surface(tv, tf, lift_amt)
+                lifted_layers.append((lv, tu, tf, tn, mat_obj))
+            chunks = mesh_coarsen.split_overlay_tile_layers(
+                lifted_layers, max_tris=MAX_TRIS
+            )
+            for chunk_layers in chunks:
+                ovl_idx += 1
+                pname = "road_ovl_t%d" % ovl_idx
+                while pname in used_names:
+                    ovl_idx += 1
+                    pname = "road_ovl_t%d" % ovl_idx
+                used_names.add(pname)
+                count += 1
+                empty, child_obs, mat_list, ntris, part_rad = build_overlay_stack_mesh(
+                    chunk_layers, pname, template_empty, template_ob, coll,
+                    smooth_normals=(coarsening > 0.0),
+                )
+                for o in bpy.data.objects:
+                    o.select_set(False)
+                empty.select_set(True)
+                bpy.context.view_layer.objects.active = empty
+                try:
+                    bpy.ops.export_scene.export_gmt_override(
+                        directory=out_dir + os.sep,
+                        filename=empty.name + ".gmt",
+                        check_existing=False)
+                    now = set(os.listdir(out_dir))
+                    want = (pname + ".gmt").lower()
+                    match = next((f for f in now if f.lower() == want), None)
+                    new = sorted(now - before)
+                    before = now
+                    if match or new:
+                        exported.append({
+                            "mesh": pname,
+                            "gmt": match or new[0],
+                            "material": mat_list[0].name if mat_list else "",
+                            "materials": [m.name for m in mat_list],
+                            "physical": False,
+                            "render": True,
+                            "lod_in": 0.0,
+                            "lod_out": 0.0,
+                            "blend": True,
+                            "radius": part_rad,
+                            "tris": ntris,
+                        })
+                        if shards > 1:
+                            exported[-1]["_seq"] = [ovl_seq, ovl_idx]
+                        ovl_exported += 1
+                    else:
+                        print("!! no file produced for %s" % pname)
+                except Exception as exc:
+                    print("!! export %s: %s" % (pname, str(exc)[:120]))
+                for ob in child_obs:
+                    mesh_data = ob.data
+                    bpy.data.objects.remove(ob, do_unlink=True)
+                    bpy.data.meshes.remove(mesh_data, do_unlink=True)
+                bpy.data.objects.remove(empty, do_unlink=True)
+        print("overlay stack: merged %d flat blended layer(s) into %d tile GMT(s)"
+              % (overlay_merged_layers, ovl_exported))
 
     # Timing trigger strips, if make_aiw.py produced them.
     extras_path = os.path.join(os.path.dirname(map_path), "sectors.json")
@@ -1195,8 +1436,8 @@ def main():
                                      "physical": True, "timing": True,
                                      "tris": len(spec["faces"])})
                     if shards > 1:
-                        # After every mesh, as in a single run.
-                        exported[-1]["_seq"] = [seq + 1, len(exported)]
+                        # After every mesh and merged overlay tile, as in a single run.
+                        exported[-1]["_seq"] = [ovl_seq + 1, len(exported)]
                     print("timing poly %s -> %s" % (spec["name"], match or new[0]))
                 else:
                     print("!! no file produced for %s" % spec["name"])

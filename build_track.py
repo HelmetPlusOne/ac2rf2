@@ -113,7 +113,7 @@ def write_clear_texture(path):
         f.write(bytes(16))
 
 
-GEOMETRY_LINES = ("EXPORTED", "backdrop", "coarsen", "materials prepared", "!!")
+GEOMETRY_LINES = ("EXPORTED", "backdrop", "coarsen", "materials prepared", "overlay stack", "!!")
 
 
 def blender_stage(pre, post, gmt_dir, jobs):
