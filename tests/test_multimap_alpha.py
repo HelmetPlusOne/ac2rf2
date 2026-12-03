@@ -807,6 +807,113 @@ class MultiMapAlphaTests(unittest.TestCase):
                 self.assertEqual(ouv[ci], uvs[oi])
                 self.assertEqual(on[ci], norms[oi])
 
+    def test_rf2_aiw_side_road_suppression_right_perp_and_start_grid_lanes(self):
+        import convert_track
+        import make_aiw
+
+        # 1. rF2 RIGHT perpendicular (+fz, -fx) and face_out heading match LochDrummond/Joesville
+        self.assertEqual(make_aiw.rf2_right_xz(1.0, 0.0), (0.0, -1.0))
+        self.assertEqual(make_aiw.rf2_right_xz(0.0, 1.0), (1.0, 0.0))
+
+        # 2. Paved surface filter excludes side roads, driveways, dust, drain, parking
+        surf = {
+            "ROAD": {"valid": True, "friction": 0.97},
+            "COBBLES": {"valid": True, "friction": 0.95},
+            "MANSIONROAD": {"valid": True, "friction": 0.96},
+            "DRIVEWAY": {"valid": True, "friction": 0.93},
+            "GASROAD": {"valid": True, "friction": 0.92},
+            "DUST": {"valid": True, "friction": 0.80},
+            "DRAIN": {"valid": True, "friction": 0.90},
+        }
+        self.assertEqual(
+            make_aiw.paved_surface_keys(surf, convert_track.key_stem),
+            {"ROAD", "COBBLES"},
+        )
+
+        # 3. Side-road spike suppression eliminates 25 m side-road mouth (4.5 -> 20.0 -> 4.5 m)
+        widths = [4.5] * 80
+        for i in range(35, 41):  # 6 wps * 4.5m = 27m side road mouth (like PCH)
+            widths[i] = 20.0
+        cleaned = make_aiw.suppress_side_road_spikes(widths, max_above_median=1.0, closed=False)
+        self.assertLessEqual(max(cleaned), 5.55)
+        self.assertGreaterEqual(min(cleaned), 4.45)
+
+        # 4. 2-1-2 start grid (like Battenbergring): LEFT <= FASTEST <= RIGHT non-crossing
+        #    and FASTEST stays centered during launch even if racing line wants +2.0 m right
+        wps = [(float(i * 5), 0.0, 0.0, 4.0) for i in range(60)]
+        wp_meta = [{
+            "perp": (0.0, 0.0, -1.0), "normal": (0.0, 1.0, 0.0),
+            "road_l": 4.0, "road_r": 4.0, "far_l": 5.0, "far_r": 5.0,
+            "coll_l": 5.0, "coll_r": 5.0, "dry_lat": 2.0, "lo_env": -2.5, "hi_env": 2.5,
+        } for _ in range(60)]
+        # Facing +X, driver's RIGHT is -Z, LEFT is +Z!
+        starts = [
+            ((50.0, 0.0, +2.2), 0.0, "AC_START_0"),  # left (-2.2m along RIGHT)
+            ((50.0, 0.0, -2.2), 0.0, "AC_START_1"),  # right (+2.2m along RIGHT)
+            ((40.0, 0.0,  0.0), 0.0, "AC_START_2"),  # center
+            ((30.0, 0.0, +2.2), 0.0, "AC_START_3"),  # left
+            ((30.0, 0.0, -2.2), 0.0, "AC_START_4"),  # right
+        ]
+        paths, anchor = make_aiw.start_grid_path_offsets(wps, starts, wp_meta=wp_meta)
+        self.assertEqual(anchor, 10)
+        # At launch anchor (wp 10), FASTEST is centered (~0.0), LEFT <= -1.8, RIGHT >= +1.8
+        f0, l0, r0 = paths[10]
+        self.assertAlmostEqual(f0, 0.0, delta=0.1)
+        self.assertLessEqual(l0, -1.8)
+        self.assertGreaterEqual(r0, 1.8)
+        # Strict non-crossing invariant across entire lap
+        for f, l, r in paths:
+            self.assertLessEqual(l, f + 1e-6)
+            self.assertLessEqual(f, r + 1e-6)
+
+        # 5. Exact 3D WallProbe ignores a steep cliff underneath a bridge deck
+        #    while still hitting the actual bridge parapet at x = +4.5 m.
+        buf = make_aiw.TriangleBuffer()
+        # Bridge deck at y = 0.0, real vertical parapet wall at x = +4.5 m (y = 0..1.5)
+        buf.extend(np.array([
+            [4.5, -5.0, 4.5, 5.0, 4.5, 5.0, 0.0, 0.0, 1.5],
+            [4.5, -5.0, 4.5, 5.0, 4.5, -5.0, 0.0, 1.5, 1.5],
+            # Steep coastal cliff triangle passing UNDER the bridge at x = 1.0 m (y = -8 m)
+            # and rising up to y = +2.0 m only far out at x = 10.0 m
+            [1.0, -5.0, 1.0, 5.0, 10.0, 0.0, -8.0, -8.0, 2.0],
+        ], dtype=np.float64).ravel())
+        wp_probe = make_aiw.WallProbe(buf, cell=8.0)
+        hit_d = wp_probe.raycast(0.0, 0.0, 0.0, 1.0, 0.0, max_dist=15.0)
+        self.assertAlmostEqual(hit_d, 4.5, delta=0.05)
+
+        # 6. Duplicate [SURFACE_N] headers in surfaces.ini (e.g. Battenbergring's
+        #    two [SURFACE_8] blocks for PATCH and PITLANE) both survive load_surfaces.
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "data"))
+            with open(os.path.join(root, "data", "surfaces.ini"), "w", encoding="utf-8") as f:
+                f.write(
+                    "[SURFACE_8]\nKEY=PATCH\nFRICTION=0.99\nIS_VALID_TRACK=1\nIS_PITLANE=0\n"
+                    "[SURFACE_8]\nKEY=PITLANE\nFRICTION=0.99\nIS_VALID_TRACK=1\nIS_PITLANE=1\n"
+                )
+            loaded = convert_track.load_surfaces(root, ac_root=root)
+            self.assertIn("PATCH", loaded)
+            self.assertIn("PITLANE", loaded)
+            self.assertTrue(loaded["PATCH"]["valid"])
+            self.assertIn("PATCH", make_aiw.paved_surface_keys(loaded, convert_track.key_stem))
+
+        # 7. 2-row staggered parallel pit lane stays smooth and clear of main track.
+        class _PitGround:
+            def on_road(self, x, z):
+                return -12.0 <= x <= 5.0 and -20.0 <= z <= 120.0
+            def height(self, x, z, fb):
+                return fb
+
+        main_wps = [(0.0, 0.0, float(z), 3.9) for z in range(-20, 120, 5)]
+        staggered_pits = (
+            [((-9.5, 0.0, float(i * 5)), 0.0, "AC_PIT_%d" % i) for i in range(10)]
+            + [((-7.0, 0.0, float(i * 5)), 0.0, "AC_PIT_%d" % (10 + i)) for i in range(10)]
+        )
+        pl = make_aiw.pitlane_from_ac(staggered_pits, main_wps, _PitGround())
+        self.assertIsNotNone(pl)
+        lane_xs = [pt[0] for pt in pl["lane"]]
+        self.assertLess(max(lane_xs) - min(lane_xs), 0.05)
+        self.assertLessEqual(max(lane_xs), -4.4)
+
 
 if __name__ == "__main__":
     unittest.main()

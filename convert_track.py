@@ -1823,6 +1823,37 @@ def read_ini(path):
     return cp
 
 
+def _iter_ini_sections(path):
+    """Yield (section_name, dict_of_kv) in file order without merging duplicate headers.
+
+    AC tracks occasionally duplicate a [SURFACE_N] header by typo (e.g.
+    Battenbergring has two [SURFACE_8] sections for PATCH and PITLANE).
+    Python's ConfigParser merges duplicate headers and silently drops the
+    earlier surface KEY.
+    """
+    try:
+        with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+            lines = f.readlines()
+    except FileNotFoundError:
+        return
+    sec = None
+    kv = {}
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith(("#", ";", "//")):
+            continue
+        if line.startswith("[") and "]" in line:
+            if sec is not None:
+                yield sec, kv
+            sec = line[1:line.index("]")].strip()
+            kv = {}
+        elif sec is not None and "=" in line:
+            k, v = line.split("=", 1)
+            kv[k.strip()] = v.strip()
+    if sec is not None:
+        yield sec, kv
+
+
 def load_surfaces(track_dir, ac_root=None, work_dir=None):
     """Global AC surfaces plus the track's own overrides, keyed by KEY."""
     out = OrderedDict()
@@ -1831,17 +1862,16 @@ def load_surfaces(track_dir, ac_root=None, work_dir=None):
         os.path.join(track_dir, "data", "surfaces.ini"),
     ]
     for path in paths:
-        cp = read_ini(path)
-        for sec in cp.sections():
+        for sec, kv in _iter_ini_sections(path):
             if not sec.startswith("SURFACE_"):
                 continue
-            key = cp[sec].get("KEY", "").strip()
+            key = kv.get("KEY", "").strip()
             if not key:
                 continue
             out[key] = {
-                "friction": float(cp[sec].get("FRICTION", "1.0") or 1.0),
-                "valid": cp[sec].get("IS_VALID_TRACK", "0").strip() == "1",
-                "pitlane": cp[sec].get("IS_PITLANE", "0").strip() == "1",
+                "friction": float(kv.get("FRICTION", "1.0") or 1.0),
+                "valid": kv.get("IS_VALID_TRACK", "0").strip() == "1",
+                "pitlane": kv.get("IS_PITLANE", "0").strip() == "1",
             }
     return out
 
