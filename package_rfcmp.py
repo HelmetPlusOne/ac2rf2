@@ -35,17 +35,38 @@ user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, w
 user32.SendMessageW.restype = wintypes.LPARAM
 user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 user32.PostMessageW.restype = wintypes.BOOL
+user32.SendMessageTimeoutW.argtypes = [
+    wintypes.HWND,
+    wintypes.UINT,
+    wintypes.WPARAM,
+    wintypes.LPARAM,
+    wintypes.UINT,
+    wintypes.UINT,
+    ctypes.POINTER(ctypes.c_size_t),
+]
+user32.SendMessageTimeoutW.restype = wintypes.LPARAM
 
 WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
+WM_NULL = 0x0000
 WM_CLOSE = 0x0010
 WM_COMMAND = 0x0111
+SMTO_ABORTIFHUNG = 0x0002
 
 # Measured from MAS2.exe (2.9.4.0) via TB_GETBUTTON and dialog control inspection.
 ID_CREATE_PACKAGE = 32824   # Main frame command: open "Mod Packager"
 ID_SINGLE_CMP_BTN = 1109    # Mod Packager: "Create Single Cmp Package"
 ID_PACKAGE_BTN = 1056       # Create Component Package: "Package"
 ID_STATUS_STATIC = 1120     # Create Component Package: status label
+
+# MAS2.exe scans existing rFactor 2 installed/package files when opening "Mod Packager",
+# which can take multiple minutes on installations with many packages or cold disk cache.
+MAS2_STARTUP_TIMEOUT = 60.0
+MAS2_PACKAGER_TIMEOUT = 600.0
+MAS2_CMP_DIALOG_TIMEOUT = 120.0
+MAS2_CMD_RETRY_INTERVAL = 5.0
+MAS2_CMD_MAX_POSTS = 3
+MAS2_WAIT_LOG_INTERVAL = 15.0
 
 # XOR-encoded GMOTOR20MAS / GMOTOR20PKG magic headers. Both use 32-bit offsets (4 GiB max).
 MAS_MAGIC = b"f1\x05D }?E-7\x08Z)?\x08U"
@@ -491,7 +512,24 @@ def _is_error_text(text):
     )
 
 
-def _run_mas2_once(mas2_exe, target_rfcmp_path, total_mas_bytes, timeout, startup_timeout=30.0):
+def _is_window_responsive(hwnd, timeout_ms=250):
+    """True if hwnd processes a WM_NULL ping within timeout_ms (False while UI thread is busy)."""
+    res = ctypes.c_size_t(0)
+    ok = user32.SendMessageTimeoutW(
+        hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, int(timeout_ms), ctypes.byref(res)
+    )
+    return bool(ok)
+
+
+def _run_mas2_once(
+    mas2_exe,
+    target_rfcmp_path,
+    total_mas_bytes,
+    timeout,
+    startup_timeout=MAS2_STARTUP_TIMEOUT,
+    packager_timeout=MAS2_PACKAGER_TIMEOUT,
+    cmp_dialog_timeout=MAS2_CMP_DIALOG_TIMEOUT,
+):
     """Single MAS2.exe automation attempt using Win32 WM_COMMAND messages."""
     mas2_cwd = os.path.dirname(mas2_exe)
     proc = subprocess.Popen([mas2_exe], cwd=mas2_cwd)
@@ -520,25 +558,27 @@ def _run_mas2_once(mas2_exe, target_rfcmp_path, total_mas_bytes, timeout, startu
                 f"Could not find MAS2 main window within {startup_timeout:.0f}s (windows seen: {summary})"
             )
         print(f"MAS2 main HWND: {mas2_hwnd}", flush=True)
+        # Wait briefly for MAS2's MFC message loop to become responsive before posting WM_COMMAND.
+        ready_deadline = time.monotonic() + 3.0
+        while time.monotonic() < ready_deadline and not _is_window_responsive(mas2_hwnd, 200):
+            time.sleep(0.1)
         time.sleep(0.2)
 
-        # 2. Open "Mod Packager" directly via MFC command ID 32824 (avoids ToolbarWindow32 mouse-click races)
+        # 2. Open "Mod Packager" directly via MFC command ID 32824 (avoids ToolbarWindow32 mouse-click races).
+        # MAS2.exe scans existing rF2 packages/manifests before showing this dialog, which can take
+        # multiple minutes; avoid spamming WM_COMMAND while MAS2's UI thread is busy scanning.
         packager_dlg = None
         btn1109 = None
-        step_deadline = time.monotonic() + 15.0
-        next_post = 0.0
+        step_start = time.monotonic()
+        step_deadline = step_start + packager_timeout
+        last_post = 0.0
+        post_count = 0
+        next_log = step_start + MAS2_WAIT_LOG_INTERVAL
         while time.monotonic() < step_deadline:
             if proc.poll() is not None:
                 raise _Mas2StartupError(
                     f"MAS2.exe exited while opening Mod Packager (exit code {proc.returncode})"
                 )
-            now = time.monotonic()
-            if now >= next_post:
-                user32.PostMessageW(mas2_hwnd, WM_COMMAND, ID_CREATE_PACKAGE, 0)
-                if next_post == 0.0:
-                    print("Sent 'Create package' command to MAS2", flush=True)
-                next_post = now + 2.0
-
             for hwnd, cls, title, vis in _enum_pid_windows(proc.pid):
                 if cls == "#32770" and "Mod Packager" in title and vis:
                     ch = _find_child_by_id(hwnd, ID_SINGLE_CMP_BTN)
@@ -548,28 +588,52 @@ def _run_mas2_once(mas2_exe, target_rfcmp_path, total_mas_bytes, timeout, startu
                         break
             if packager_dlg and btn1109:
                 break
-            time.sleep(0.1)
+
+            now = time.monotonic()
+            if post_count == 0 or (
+                post_count < MAS2_CMD_MAX_POSTS
+                and (now - last_post) >= MAS2_CMD_RETRY_INTERVAL
+                and _is_window_responsive(mas2_hwnd, 250)
+            ):
+                user32.PostMessageW(mas2_hwnd, WM_COMMAND, ID_CREATE_PACKAGE, 0)
+                if post_count == 0:
+                    print(
+                        "Sent 'Create package' command to MAS2 "
+                        "(waiting for Mod Packager; MAS2 may scan existing files for several minutes)...",
+                        flush=True,
+                    )
+                post_count += 1
+                last_post = now
+
+            if now >= next_log:
+                elapsed = int(now - step_start)
+                print(
+                    f"Waiting for MAS2 'Mod Packager' dialog... ({elapsed}s elapsed)",
+                    flush=True,
+                )
+                next_log = now + MAS2_WAIT_LOG_INTERVAL
+            time.sleep(0.2)
 
         if not packager_dlg or not btn1109:
-            raise _Mas2StartupError("Could not find 'Create Single Cmp Package' button (1109)")
+            raise _Mas2StartupError(
+                f"Could not find 'Create Single Cmp Package' button (1109) within {packager_timeout:.0f}s"
+            )
         print(f"Found 'Create Single Cmp Package' button (HWND {btn1109}), clicking...", flush=True)
 
         # 3. Open "Create Component Package" dialog via WM_COMMAND (BN_CLICKED = 0)
         cmp_dlg = None
         pkg_btn = None
         status_static = None
-        step_deadline = time.monotonic() + 15.0
-        next_post = 0.0
+        step_start = time.monotonic()
+        step_deadline = step_start + cmp_dialog_timeout
+        last_post = 0.0
+        post_count = 0
+        next_log = step_start + MAS2_WAIT_LOG_INTERVAL
         while time.monotonic() < step_deadline:
             if proc.poll() is not None:
                 raise _Mas2StartupError(
                     f"MAS2.exe exited while opening Create Component Package dialog (exit code {proc.returncode})"
                 )
-            now = time.monotonic()
-            if now >= next_post:
-                user32.PostMessageW(packager_dlg, WM_COMMAND, ID_SINGLE_CMP_BTN, btn1109)
-                next_post = now + 2.0
-
             for hwnd, cls, title, vis in _enum_pid_windows(proc.pid):
                 if cls == "#32770" and vis and "Mod Packager" not in title and ("Component" in title or "Package" in title):
                     ch_pkg = _find_child_by_id(hwnd, ID_PACKAGE_BTN)
@@ -580,10 +644,30 @@ def _run_mas2_once(mas2_exe, target_rfcmp_path, total_mas_bytes, timeout, startu
                         break
             if cmp_dlg and pkg_btn:
                 break
-            time.sleep(0.1)
+
+            now = time.monotonic()
+            if post_count == 0 or (
+                post_count < MAS2_CMD_MAX_POSTS
+                and (now - last_post) >= MAS2_CMD_RETRY_INTERVAL
+                and _is_window_responsive(packager_dlg, 250)
+            ):
+                user32.PostMessageW(packager_dlg, WM_COMMAND, ID_SINGLE_CMP_BTN, btn1109)
+                post_count += 1
+                last_post = now
+
+            if now >= next_log:
+                elapsed = int(now - step_start)
+                print(
+                    f"Waiting for MAS2 'Create Component Package' dialog... ({elapsed}s elapsed)",
+                    flush=True,
+                )
+                next_log = now + MAS2_WAIT_LOG_INTERVAL
+            time.sleep(0.2)
 
         if not cmp_dlg or not pkg_btn:
-            raise _Mas2StartupError("Could not find 'Create Component Package' dialog or Package button (1056)")
+            raise _Mas2StartupError(
+                f"Could not find 'Create Component Package' dialog or Package button (1056) within {cmp_dialog_timeout:.0f}s"
+            )
 
         print(f"Found 'Create Component Package' (HWND {cmp_dlg}), Package button (HWND {pkg_btn})", flush=True)
         time.sleep(0.3)

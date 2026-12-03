@@ -965,6 +965,96 @@ class Kn5Tests(unittest.TestCase):
             for p in res_rec:
                 self.assertLess(os.path.getsize(p), 350)
 
+    def test_mas2_waits_for_slow_packager_scan_without_spamming_command(self):
+        import package_rfcmp
+
+        # Default dialog-open timeouts must allow multi-minute MAS2 file scans.
+        self.assertGreaterEqual(package_rfcmp.MAS2_PACKAGER_TIMEOUT, 300.0)
+        self.assertGreaterEqual(package_rfcmp.MAS2_CMP_DIALOG_TIMEOUT, 60.0)
+
+        with tempfile.TemporaryDirectory() as root:
+            target_rfcmp = os.path.join(root, "track_v1.0.rfcmp")
+            mas2_exe = os.path.join(root, "MAS2.exe")
+
+            class FakeProc:
+                pid = 4242
+                returncode = None
+
+                def poll(self):
+                    return self.returncode
+
+                def wait(self, timeout=None):
+                    self.returncode = 0
+                    return 0
+
+                def kill(self):
+                    self.returncode = -9
+
+            clock = [0.0]
+            posted = []
+
+            def fake_monotonic():
+                return clock[0]
+
+            def fake_sleep(dt):
+                # Advance simulated time quickly while polling for the slow scan.
+                clock[0] += 10.0 if 1.0 <= clock[0] < 180.0 else dt
+
+            def fake_post(hwnd, msg, wparam, lparam):
+                posted.append((hwnd, msg, wparam, lparam))
+                if wparam == package_rfcmp.ID_PACKAGE_BTN:
+                    with open(target_rfcmp, "wb") as f:
+                        f.write(package_rfcmp.PKG_MAGIC + b"\x00" * 128)
+                return 1
+
+            def fake_responsive(hwnd, timeout_ms=250):
+                # Simulate MAS2 UI thread blocked scanning existing files for 180s after ID_CREATE_PACKAGE
+                if hwnd == 1001 and any(wp == package_rfcmp.ID_CREATE_PACKAGE for _, _, wp, _ in posted):
+                    return clock[0] >= 180.0
+                return True
+
+            def fake_enum(pid):
+                wins = [(1001, "Afx:00400000:0", "MAS2", True)]
+                if any(wp == package_rfcmp.ID_CREATE_PACKAGE for _, _, wp, _ in posted) and clock[0] >= 180.0:
+                    wins.append((2002, "#32770", "rFactor 2 Mod Packager", True))
+                if any(wp == package_rfcmp.ID_SINGLE_CMP_BTN for _, _, wp, _ in posted):
+                    wins.append((3003, "#32770", "Create Single Component Package", True))
+                return wins
+
+            def fake_find_child(parent, ctrl_id):
+                if parent == 2002 and ctrl_id == package_rfcmp.ID_SINGLE_CMP_BTN:
+                    return 2109
+                if parent == 3003 and ctrl_id == package_rfcmp.ID_PACKAGE_BTN:
+                    return 3056
+                if parent == 3003 and ctrl_id == package_rfcmp.ID_STATUS_STATIC:
+                    return 3120
+                return None
+
+            def fake_get_text(hwnd, buf, n):
+                if hwnd == 3120 and any(wp == package_rfcmp.ID_PACKAGE_BTN for _, _, wp, _ in posted):
+                    buf.value = "Component packaging complete with no errors"
+                    return len(buf.value)
+                buf.value = ""
+                return 0
+
+            with mock.patch.object(package_rfcmp.subprocess, "Popen", return_value=FakeProc()), \
+                 mock.patch.object(package_rfcmp.time, "monotonic", side_effect=fake_monotonic), \
+                 mock.patch.object(package_rfcmp.time, "sleep", side_effect=fake_sleep), \
+                 mock.patch.object(package_rfcmp, "_enum_pid_windows", side_effect=fake_enum), \
+                 mock.patch.object(package_rfcmp, "_find_child_by_id", side_effect=fake_find_child), \
+                 mock.patch.object(package_rfcmp, "_is_window_responsive", side_effect=fake_responsive), \
+                 mock.patch.object(package_rfcmp.user32, "PostMessageW", side_effect=fake_post), \
+                 mock.patch.object(package_rfcmp.user32, "GetWindowTextW", side_effect=fake_get_text):
+                package_rfcmp._run_mas2_once(mas2_exe, target_rfcmp, total_mas_bytes=64, timeout=60)
+
+            self.assertTrue(os.path.isfile(target_rfcmp))
+            create_posts = [p for p in posted if p[2] == package_rfcmp.ID_CREATE_PACKAGE]
+            self.assertEqual(
+                len(create_posts),
+                1,
+                f"Expected ID_CREATE_PACKAGE to be posted once during 180s busy scan, got {len(create_posts)}",
+            )
+
     def test_is_barrier_row_disables_hat_on_walls_only(self):
         import finalize_track
 
