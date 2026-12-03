@@ -774,6 +774,39 @@ class MultiMapAlphaTests(unittest.TestCase):
             self.assertTrue(np.allclose(road_smooth._read_rf2_gmt_geom(p_patch)[3][:, 1], y_patch_before))
             self.assertTrue(np.allclose(road_smooth._read_rf2_gmt_geom(p_steep)[3][:, 1], y_steep_before))
 
+    def test_split_double_sided_faces_preserves_back_side_and_drops_exact_dups(self):
+        import mesh_coarsen
+
+        verts = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (1.0, 1.0, 0.0)]
+        uvs = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
+        norms = [(0.0, 0.0, 1.0)] * 4
+        single_faces = [(0, 1, 2), (1, 3, 2)]
+        ov, ouv, of, on = mesh_coarsen.split_double_sided_faces(verts, uvs, single_faces, norms)
+        self.assertIs(ov, verts)
+        self.assertEqual(of, single_faces)
+
+        ds_faces = [
+            (0, 1, 2), (1, 3, 2),  # front
+            (2, 3, 1), (2, 1, 0),  # back (opposite winding, shared indices)
+            (1, 2, 0),             # exact same-winding cyclic dup -> drop
+            (0, 0, 1),             # degenerate -> drop
+        ]
+        ov, ouv, of, on = mesh_coarsen.split_double_sided_faces(verts, uvs, ds_faces, norms)
+        self.assertEqual(len(ov), 8)
+        self.assertEqual(len(ouv), 8)
+        self.assertEqual(len(on), 8)
+        self.assertEqual(len(of), 4)
+        self.assertEqual(of[:2], [(0, 1, 2), (1, 3, 2)])
+        self.assertTrue(all(vi >= 4 for f in of[2:] for vi in f))
+        tri_keys = [tuple(sorted(f)) for f in of]
+        self.assertEqual(len(tri_keys), len(set(tri_keys)))
+        for bi, (a, b, c) in enumerate(of[2:]):
+            orig = ds_faces[2 + bi]
+            for ci, oi in zip((a, b, c), orig):
+                self.assertEqual(ov[ci], verts[oi])
+                self.assertEqual(ouv[ci], uvs[oi])
+                self.assertEqual(on[ci], norms[oi])
+
 
 if __name__ == "__main__":
     unittest.main()

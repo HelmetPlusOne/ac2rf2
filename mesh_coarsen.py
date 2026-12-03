@@ -573,6 +573,74 @@ def apply_face_repairs(verts, uvs, faces, normals, drop_faces=None, flip_faces=N
     return out_verts, out_uvs, out_faces, out_norms
 
 
+def split_double_sided_faces(verts, uvs, faces, normals=None):
+    """Clone shared vertices on opposite-winding duplicate faces before Blender import.
+
+    AC foliage/billboard/fence meshes (such as ``ksTree`` cards) often store a
+    double-sided card as two triangles sharing the exact same 3 vertex indices
+    in opposite winding order, ``(a, b, c)`` and ``(c, b, a)``. Blender's
+    ``Mesh.from_pydata`` + ``Mesh.validate`` forbids two polygons sharing an
+    unordered vertex set ``{a, b, c}`` and deletes half the triangles — often
+    keeping the front winding on one half of a quad and the back winding on the
+    other half, causing back-face culling to slice trees diagonally in two.
+
+    Allocating one cloned back-side copy per referenced vertex preserves both
+    sides intact (with identical positions, UVs, and AC vertex normals) while
+    cleanly dropping exact same-winding duplicate triangles.
+    """
+    if not faces:
+        return verts, uvs, faces, normals
+
+    seen = {}
+    has_dup = False
+    for a, b, c in faces:
+        if a == b or b == c or c == a:
+            has_dup = True
+            break
+        key = (a, b, c) if a < b < c else tuple(sorted((a, b, c)))
+        if key in seen:
+            has_dup = True
+            break
+        seen[key] = True
+    if not has_dup:
+        return verts, uvs, faces, normals
+
+    out_verts = list(verts)
+    out_uvs = list(uvs) if uvs is not None else None
+    out_norms = list(normals) if normals is not None else None
+    out_faces = []
+    # Map sorted (v0, v1, v2) -> bitmask of emitted orientations: 1 (even), 2 (odd).
+    emitted = {}
+    back_remap = {}
+
+    for a, b, c in faces:
+        if a == b or b == c or c == a:
+            continue
+        key = tuple(sorted((a, b, c)))
+        s0, s1, s2 = key
+        ori_bit = 1 if (a, b, c) in ((s0, s1, s2), (s1, s2, s0), (s2, s0, s1)) else 2
+        mask = emitted.get(key, 0)
+        if mask & ori_bit:
+            continue
+        emitted[key] = mask | ori_bit
+        if mask == 0:
+            out_faces.append((a, b, c))
+        else:
+            cloned = []
+            for vi in (a, b, c):
+                bi = back_remap.get(vi)
+                if bi is None:
+                    bi = back_remap[vi] = len(out_verts)
+                    out_verts.append(out_verts[vi])
+                    if out_uvs is not None:
+                        out_uvs.append(out_uvs[vi])
+                    if out_norms is not None:
+                        out_norms.append(out_norms[vi])
+                cloned.append(bi)
+            out_faces.append(tuple(cloned))
+    return out_verts, out_uvs, out_faces, out_norms
+
+
 # Stacked flat blended ground/road overlays (grooves, skid marks, cracks,
 # fallen leaves, moss). Merging them per spatial tile into one multi-material
 # GMT ordered bottom-to-top with strictly increasing lifts prevents gMotor

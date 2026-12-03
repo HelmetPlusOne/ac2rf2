@@ -296,6 +296,9 @@ def build_mesh(geom, matrix, name, material, template_empty, template_ob, coll,
                smooth_normals=False):
     verts, uvs, faces = geom[:3]
     normals = geom[3] if len(geom) > 3 else None
+    verts, uvs, faces, normals = mesh_coarsen.split_double_sided_faces(
+        verts, uvs, faces, normals
+    )
     # Bake the placement into the vertices and keep every object transform at
     # identity. Left on the object, the rotation is stored in the gmt and
     # applied again at runtime, which stands the whole track on its side.
