@@ -196,7 +196,9 @@ def make_shader_template(template_ob, shader, slots):
 
 
 def sanitize(name):
-    out = "".join(c if c.isalnum() or c == "_" else "_" for c in name)
+    out = "".join(
+        c if c.isascii() and (c.isalnum() or c == "_") else "_" for c in name
+    )
     return out or "mesh"
 
 

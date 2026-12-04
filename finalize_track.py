@@ -31,9 +31,16 @@ BARRIER_MAT_PREFIXES = ("wall_", "twal_", "twall_", "grdr_", "safer_", "cwal_", 
 BARRIER_SURFACE_KEYS = ("WALL", "TYREWALL", "GUARDRAIL", "SAFER")
 
 
+def _is_safe_ascii_gmt(name):
+    """Return True when a GMT filename is pure ASCII and safe for rF2/MAS2."""
+    return bool(name) and name.isascii() and all(
+        c.isalnum() or c in "_.-" for c in name
+    )
+
+
 def venue_dir_name(venue):
     """Keep rF2 Locations/<dir> folder names short enough for gMotor path buffers."""
-    clean = re.sub(r"\s+", "_", (venue or "").strip()) or "track"
+    clean = re.sub(r"[^A-Za-z0-9_.-]+", "_", (venue or "").strip()) or "track"
     if len(clean) <= MAX_VENUE_DIR_LENGTH:
         return clean
     suffix = hashlib.sha1(clean.casefold().encode("utf-8")).hexdigest()[:8]
@@ -68,6 +75,7 @@ def is_barrier_row(row):
 
 def instance_identifier(name, used=None):
     """Keep SCN Instance= names within 31-char limit (+ NUL = 32 bytes)."""
+    name = re.sub(r"[^A-Za-z0-9_.-]", "_", name) or "inst"
     if len(name) <= MAX_INSTANCE_NAME_LENGTH and (
         used is None or name.casefold() not in used
     ):
@@ -594,7 +602,6 @@ def main():
     cx = cy = cz = 0.0
     aiw_src = os.path.join(out_dir, venue + ".AIW")
     if os.path.exists(aiw_src):
-        import re
         m = re.search(r"wp_pos=\(([-\d.]+),([-\d.]+),([-\d.]+)\)",
                       open(aiw_src, encoding="utf-8", errors="replace").read())
         if m:
@@ -618,6 +625,29 @@ def main():
     # do not write depth, so a huge backdrop drawn after the trees paints over
     # them.
     exported.sort(key=lambda r: (bool(r.get("blend")), -float(r.get("radius", 0.0))))
+
+    # Sanitize any non-ASCII GMT filenames (e.g. accented AC node names from
+    # older exports) so MAS2 / rF2 only see pure-ASCII GMT names.
+    existing_gmts = {r["gmt"].lower() for r in exported}
+    gmt_rename_map = {}
+    for row in exported:
+        src_name = row["gmt"]
+        if not _is_safe_ascii_gmt(src_name):
+            src_low = src_name.lower()
+            dst = gmt_rename_map.get(src_low)
+            if dst is None:
+                base, ext = os.path.splitext(src_name)
+                clean_base = re.sub(r"[^A-Za-z0-9_.-]", "_", base) or "mesh"
+                clean_ext = ext if _is_safe_ascii_gmt(ext) else ".gmt"
+                cand = clean_base + clean_ext
+                idx = 2
+                while cand.lower() in existing_gmts:
+                    cand = "%s_%d%s" % (clean_base, idx, clean_ext)
+                    idx += 1
+                dst = cand
+                gmt_rename_map[src_low] = dst
+                existing_gmts.add(dst.lower())
+            row["gmt"] = dst
 
     sx, sy, sz = sun_direction(out_dir)
     lines = [SCN_HEADER.format(venue=venue, layout=layout, venue_dir=venue_dir,
@@ -686,10 +716,13 @@ def main():
     for f in os.listdir(gmt_dir):
         if not f.lower().endswith(".gmt"):
             continue
-        if args.minimal and f.lower() not in wanted:
+        dst_name = gmt_rename_map.get(f.lower(), f)
+        if not _is_safe_ascii_gmt(dst_name) and dst_name.lower() not in wanted:
+            continue
+        if args.minimal and dst_name.lower() not in wanted:
             continue
         ov, nv, ob, nb = gmt_dedup.dedup_file(
-            os.path.join(gmt_dir, f), os.path.join(gmts, f),
+            os.path.join(gmt_dir, f), os.path.join(gmts, dst_name),
             mesh_coarsening=args.mesh_coarsening)
         old_verts += ov
         new_verts += nv

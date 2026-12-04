@@ -2163,6 +2163,71 @@ class Kn5Tests(unittest.TestCase):
         self.assertLess(pl_fb["exit"], 20)
         self.assertLess(pl_fb["boxes"][0][2], pl_fb["boxes"][-1][2])
 
+    def test_non_ascii_gmt_names_are_sanitized_for_blender_and_finalize(self):
+        import json
+        import shutil
+        import finalize_track
+
+        bs_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "blender_stage.py",
+        )
+        with open(bs_path, encoding="utf-8") as f:
+            src = f.read()
+        ns = {}
+        start = src.index("def sanitize(")
+        end = src.index("\n\n", start)
+        exec(src[start:end], ns)
+        self.assertEqual(ns["sanitize"]("mini_poste_señal"), "mini_poste_se_al")
+        self.assertEqual(ns["sanitize"]("mini_poste_se\uffc3\uffb1al"), "mini_poste_se__al")
+        self.assertTrue(ns["sanitize"]("señales_de_curva").isascii())
+
+        with tempfile.TemporaryDirectory() as root:
+            venue = "españa_test"
+            out_dir = os.path.join(root, venue)
+            gmt_dir = os.path.join(out_dir, "gmt")
+            os.makedirs(gmt_dir)
+
+            bad_gmt = "mini_poste_se\uffc3\uffb1al.gmt"
+            collide_gmt = "mini_poste_se__al.gmt"
+            rows = []
+            for fn, timing in (
+                ("xfinish.gmt", True),
+                ("xsector1.gmt", True),
+                ("xsector2.gmt", True),
+                (collide_gmt, False),
+                (bad_gmt, False),
+            ):
+                with open(os.path.join(gmt_dir, fn), "wb") as f:
+                    f.write(b"GMT_DUMMY")
+                rows.append({
+                    "gmt": fn, "mesh": os.path.splitext(fn)[0],
+                    "physical": timing, "timing": timing,
+                    "blend": False, "radius": 1.0,
+                })
+            with open(os.path.join(gmt_dir, "exported.json"), "w", encoding="utf-8") as f:
+                json.dump(rows, f)
+
+            def fake_dedup(src_p, dst_p, mesh_coarsening=0.0):
+                shutil.copy2(src_p, dst_p)
+                return 0, 0, 0, 0
+
+            with mock.patch.object(sys, "argv", ["finalize_track.py", out_dir, "--road-smoothness", "0"]), \
+                    mock.patch("gmt_dedup.dedup_file", side_effect=fake_dedup):
+                finalize_track.main()
+
+            vdir = finalize_track.venue_dir_name(venue)
+            self.assertTrue(vdir.isascii())
+            staged_gmts = os.listdir(os.path.join(out_dir, "rf2", vdir, "Assets", "GMTs"))
+            self.assertTrue(all(n.isascii() for n in staged_gmts))
+            self.assertIn("mini_poste_se__al.gmt", staged_gmts)
+            self.assertIn("mini_poste_se__al_2.gmt", staged_gmts)
+            scn_path = os.path.join(out_dir, "rf2", vdir, vdir, vdir + ".scn")
+            with open(scn_path, encoding="utf-8") as f:
+                scn = f.read()
+            self.assertIn("MeshFile=mini_poste_se__al_2.gmt", scn)
+            self.assertNotIn("\uffc3", scn)
+
 
 if __name__ == "__main__":
     unittest.main()
