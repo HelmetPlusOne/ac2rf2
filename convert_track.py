@@ -66,14 +66,22 @@ LAP_REACH = 25.0
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".bmp", ".gif")
 
 
-def texture_alpha_stats(kn5_paths):
-    """Percentage of each embedded DXT5 texture that is fully opaque."""
+def texture_alpha_stats(kn5_paths, sizes_out=None):
+    """Percentage of each embedded DXT5 texture that is fully opaque.
+
+    When ``sizes_out`` is provided, also records each embedded texture's byte
+    length keyed by lowercased texture name (matching ``extract_textures``
+    overwrite order) so CSP external textures can replace tiny embedded stubs
+    in-place without duplicating large files.
+    """
     stats = {}
     for path in kn5_paths:
         if not os.path.exists(path):
             continue
         for name, blob in embedded_textures(path):
             stats[name] = opaque_percent(blob)
+            if sizes_out is not None:
+                sizes_out[name.lower()] = len(blob)
     return stats
 
 
@@ -1057,6 +1065,29 @@ _CSP_TEX_SLOTS = {
 _CSP_MULTILAYER_SLOTS = frozenset({
     "txMask", "txDetailR", "txDetailG", "txDetailB", "txDetailA", "txDetailNM",
 })
+_CSP_PBR_TEX_KEYS = {
+    "TEXTUREALBEDO": "txDiffuse",
+    "TEXTURENORMAL": "txNormal",
+    "TEXTURESPECULAR": "txMaps",
+}
+# Embedded KN5 textures at or below this size are tiny placeholder stubs
+# (e.g. 4x4 DXT1 = 136 B, 1x1 PNG = ~70 B) meant to be replaced by real loose
+# textures shipped in extension/ or texture/.
+_STUB_TEXTURE_MAX_BYTES = 512
+
+
+def _resolve_csp_file(rel_path, cfg_dir, track_dir):
+    """Resolve an external texture file referenced by CSP ext_config.ini."""
+    cleaned = rel_path.strip().strip("\"'")
+    if not cleaned:
+        return None
+    for base in (cfg_dir, track_dir):
+        if not base:
+            continue
+        cand = os.path.normpath(os.path.join(base, cleaned))
+        if os.path.isfile(cand):
+            return cand
+    return None
 # Scalar material properties accepted from CSP [SHADER_REPLACEMENT_...] PROP_*
 # lines. Deliberately excludes ksAmbient and ksDiffuse: CSP shader replacements
 # often set PBR-tuned diffuse values (e.g. ksDiffuse = 0.15) that assume CSP's
@@ -1081,15 +1112,17 @@ _CSP_SHADER_PROPS = {
 
 
 def csp_shader_replacements(track_dir, ac_root, layout_root=None):
-    """Parse unconditional CSP ``[SHADER_REPLACEMENT_...]`` shader, alpha,
-    resource, and material-property rules.
+    """Parse unconditional CSP ``[SHADER_REPLACEMENT_...]`` and
+    ``[Material_PBR]`` shader, alpha, resource, and material-property rules.
 
     Many modded AC tracks leave foliage, signs, decals, or road segments as
-    plain ``ksPerPixel`` inside the KN5 and upgrade them at runtime via
-    ``[SHADER_REPLACEMENT_...]`` blocks (``SHADER = ksTree`` /
+    plain ``ksPerPixel`` (or tiny 4x4 stubs) inside the KN5 and upgrade them at
+    runtime via ``[SHADER_REPLACEMENT_...]`` blocks (``SHADER = ksTree`` /
     ``ksMultilayer_fresnel_nm``, ``BLEND_MODE = ALPHA_TEST`` / ``ALPHA_BLEND``,
     ``IS_TRANSPARENT = 1``, ``CAST_SHADOWS = 0``, ``RESOURCE_n`` /
-    ``RESOURCE_TEXTURE_n`` / ``RESOURCE_FILE_n``, and ``PROP_...``).
+    ``RESOURCE_TEXTURE_n`` / ``RESOURCE_FILE_n``, and ``PROP_...``) or CSP
+    ``[Material_PBR]`` template blocks (``TextureAlbedo``, ``TextureNormal``,
+    ``TextureSpecular``).
     """
     blocks = []
     cur = None
@@ -1104,6 +1137,17 @@ def csp_shader_replacements(track_dir, ac_root, layout_root=None):
                     head = line.upper()
                     if head.startswith("[SHADER_REPLACEMENT"):
                         cur = {
+                            "_kind": "shader_replacement",
+                            "_cfg_dir": cfg_dir,
+                            "_props": [],
+                            "_res_slots": {},
+                            "_res_tex": {},
+                            "_res_file": {},
+                        }
+                        blocks.append(cur)
+                    elif head == "[MATERIAL_PBR]" or head.startswith("[MATERIAL_PBR_"):
+                        cur = {
+                            "_kind": "material_pbr",
                             "_cfg_dir": cfg_dir,
                             "_props": [],
                             "_res_slots": {},
@@ -1140,6 +1184,7 @@ def csp_shader_replacements(track_dir, ac_root, layout_root=None):
         if b.get("CONDITION", "").strip():
             continue
 
+        kind = b.get("_kind", "shader_replacement")
         shader = (b.get("SHADER") or "").strip() or None
         bm_raw = (b.get("BLEND_MODE") or "").strip().upper()
         blend_mode = None
@@ -1184,21 +1229,48 @@ def csp_shader_replacements(track_dir, ac_root, layout_root=None):
         resources = {}
         cfg_dir = b.get("_cfg_dir", "")
         for rid, raw_slot in b.get("_res_slots", {}).items():
+            # Support both separate RESOURCE_n / RESOURCE_FILE_n /
+            # RESOURCE_TEXTURE_n keys and the CSP single-line shorthand
+            # ``RESOURCE_n = txSlot, filename.dds``.
+            inline_target = ""
+            if "," in raw_slot:
+                parts = [x.strip() for x in raw_slot.split(",")]
+                raw_slot = parts[0]
+                if len(parts) >= 2:
+                    inline_target = parts[1].strip().strip("\"'")
             slot = _CSP_TEX_SLOTS.get(raw_slot.strip().lower())
             if not slot:
                 continue
-            rtex = (b.get("_res_tex", {}).get(rid) or "").strip()
-            rfile = (b.get("_res_file", {}).get(rid) or "").strip()
-            if rtex:
-                resources[slot] = ("texture", rtex)
-            elif rfile:
-                cand = os.path.normpath(os.path.join(cfg_dir, rfile))
-                if not os.path.isfile(cand):
-                    alt = os.path.normpath(os.path.join(track_dir, rfile))
-                    if os.path.isfile(alt):
-                        cand = alt
-                if os.path.isfile(cand):
+            rtex = (b.get("_res_tex", {}).get(rid) or "").strip().strip("\"'")
+            rfile = (b.get("_res_file", {}).get(rid) or "").strip().strip("\"'")
+            if rfile:
+                cand = _resolve_csp_file(rfile, cfg_dir, track_dir)
+                if cand:
                     resources[slot] = ("file", cand, os.path.basename(cand))
+            elif rtex:
+                resources[slot] = ("texture", rtex)
+            elif inline_target:
+                cand = _resolve_csp_file(inline_target, cfg_dir, track_dir)
+                if cand:
+                    resources[slot] = ("file", cand, os.path.basename(cand))
+                else:
+                    resources[slot] = ("texture", inline_target)
+
+        if kind == "material_pbr":
+            for pbr_key, slot in _CSP_PBR_TEX_KEYS.items():
+                val = (b.get(pbr_key) or "").strip().strip("\"'")
+                if not val:
+                    continue
+                cand = _resolve_csp_file(val, cfg_dir, track_dir)
+                if cand:
+                    resources[slot] = ("file", cand, os.path.basename(cand))
+                else:
+                    resources[slot] = ("texture", val)
+            if resources and shader is None:
+                # CSP's common/materials_pbr.ini binds fuPBR (albedo + normal +
+                # specular), replacing any KN5 ksPerPixelMultiMap_NMDetail
+                # detail-texture pipeline.
+                shader = "fuPBR"
 
         if (shader is None and blend_mode is None and is_transparent is None
                 and cast_shadows is None and alpha_ref is None
@@ -1240,8 +1312,10 @@ def csp_shader_replacements(track_dir, ac_root, layout_root=None):
 
 
 def apply_csp_shader_replacements(mat, mesh_name, cast_shadows, rules,
-                                  known_textures=None, extra_files=None):
-    """Apply matching CSP ``[SHADER_REPLACEMENT_...]`` rules to a KN5 material.
+                                  known_textures=None, extra_files=None,
+                                  embedded_sizes=None):
+    """Apply matching CSP ``[SHADER_REPLACEMENT_...]`` and ``[Material_PBR]``
+    rules to a KN5 material.
 
     Returns ``(effective_mat, effective_cast_shadows, changed)``. Never mutates
     the input ``mat`` in-place so per-mesh rules cannot leak to other meshes.
@@ -1342,9 +1416,23 @@ def apply_csp_shader_replacements(mat, mesh_name, cast_shadows, rules,
                 abs_path, base_name = spec[1], spec[2]
                 if not os.path.isfile(abs_path):
                     continue
+                low = base_name.lower()
                 tkey = base_name
-                if known_textures is not None and tkey.lower() in known_textures:
-                    tkey = "csp_" + base_name
+                if known_textures is not None and low in known_textures:
+                    emb_size = (embedded_sizes or {}).get(low)
+                    canon = known_textures[low]
+                    prev = extra_files.get(canon) if extra_files is not None else None
+                    if (emb_size is not None
+                            and emb_size <= _STUB_TEXTURE_MAX_BYTES
+                            and os.path.getsize(abs_path) > emb_size
+                            and (prev is None
+                                 or os.path.normcase(prev) == os.path.normcase(abs_path))):
+                        # KN5 only embedded a tiny placeholder stub (e.g. 4x4
+                        # grey DDS); replace it in-place under its own name so
+                        # we do not keep both the stub and a duplicated copy.
+                        tkey = canon
+                    else:
+                        tkey = "csp_" + base_name
                 eff_textures[slot] = tkey
                 csp_injected_slots.add(slot)
                 if extra_files is not None:
@@ -2085,27 +2173,45 @@ def extract_textures(kn5_paths, tex_dir, names):
     return n
 
 
-def loose_textures(track_dir, tex_dir, names):
+def loose_textures(track_dir, tex_dir, names, layout_root=None):
     """Use the full textures a track ships beside its kn5 files.
 
-    Some mods embed tiny placeholders in the kn5 (ek_nagao: 1x1 PNGs) and
-    ship the real images, up to 22 MB each, in <track>/texture under the same
-    names. Taking the placeholders gave rF2 1x1 textures it refused to load.
-    Only a bigger file replaces an embedded one, so a stale copy in that
-    folder never overrides real content.
+    Some mods embed tiny placeholders in the kn5 (ek_nagao: 1x1 PNGs;
+    rsr_scotkart_remaster: 4x4 grey DDS stubs) and ship the real images, up to
+    45 MB each, in ``<track>/texture`` or ``<track>/extension`` under the same
+    names. Taking the placeholders gave blank grey or 1x1 textures.
+    In ``texture/``, any bigger file replaces an embedded one. In
+    ``extension/``, only tiny embedded stubs (<= 512 bytes) are replaced so
+    per-material CSP overrides never clobber real embedded KN5 textures.
     """
-    folder = os.path.join(track_dir, "texture")
-    if not os.path.isdir(folder):
-        return 0
+    names_ci = {k.lower(): v for k, v in names.items()}
+    folders = [(os.path.join(track_dir, "texture"), False)]
+    ext_dirs = [os.path.join(track_dir, "extension")]
+    if layout_root:
+        lay_ext = os.path.join(layout_root, "extension")
+        if os.path.normcase(os.path.abspath(lay_ext)) != os.path.normcase(os.path.abspath(ext_dirs[0])):
+            ext_dirs.append(lay_ext)
+    for d in ext_dirs:
+        folders.append((d, True))
+
     n = 0
-    for name in os.listdir(folder):
-        src = os.path.join(folder, name)
-        dst = os.path.join(tex_dir, names.get(name, name))
-        if not os.path.isfile(src) or not os.path.exists(dst):
+    for folder, stubs_only in folders:
+        if not os.path.isdir(folder):
             continue
-        if os.path.getsize(src) > os.path.getsize(dst):
-            shutil.copyfile(src, dst)
-            n += 1
+        for name in os.listdir(folder):
+            src = os.path.join(folder, name)
+            if not os.path.isfile(src):
+                continue
+            mapped = names.get(name) or names_ci.get(name.lower()) or name
+            dst = os.path.join(tex_dir, mapped)
+            if not os.path.exists(dst):
+                continue
+            dst_size = os.path.getsize(dst)
+            if stubs_only and dst_size > _STUB_TEXTURE_MAX_BYTES:
+                continue
+            if os.path.getsize(src) > dst_size:
+                shutil.copyfile(src, dst)
+                n += 1
     return n
 
 
@@ -2164,7 +2270,8 @@ def main():
     print("surface keys: %s" % ", ".join(surfaces))
 
 
-    alpha = texture_alpha_stats(kn5_paths)
+    embedded_sizes = {}
+    alpha = texture_alpha_stats(kn5_paths, sizes_out=embedded_sizes)
     known_textures = {k.lower(): k for k in alpha}
     csp_extra_files = {}
     hidden_mesh_rx, hidden_mat_rx = csp_hidden_meshes(
@@ -2206,6 +2313,7 @@ def main():
                     mat, n.name, eff_cast_shadows, shader_rules,
                     known_textures=known_textures,
                     extra_files=csp_extra_files,
+                    embedded_sizes=embedded_sizes,
                 )
                 if _sr_changed:
                     csp_shader_count += 1
@@ -2595,9 +2703,9 @@ def main():
             shutil.rmtree(tex_dir)
         os.makedirs(tex_dir)
         print("extracted %d textures" % extract_textures(kn5_paths, tex_dir, tex_names))
-        n = loose_textures(track_dir, tex_dir, tex_names)
+        n = loose_textures(track_dir, tex_dir, tex_names, layout_root=layout_root)
         if n:
-            print("   took %d textures from the track's texture folder over the "
+            print("   took %d textures from the track's texture/extension folder over the "
                   "placeholders inside the kn5" % n)
         if csp_extra_files:
             copied = 0

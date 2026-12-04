@@ -1833,6 +1833,173 @@ class Kn5Tests(unittest.TestCase):
             self.assertTrue(any("xfinish off-track" in b for b in bad))
             self.assertTrue(any("xsector1 flat" in b for b in bad))
 
+    def test_csp_material_pbr_inline_resource_and_extension_stubs(self):
+        import bake_layers
+        import convert_track
+        import kn5
+
+        with tempfile.TemporaryDirectory() as root:
+            track_dir = os.path.join(root, "scotkart")
+            ext_dir = os.path.join(track_dir, "extension")
+            tex_override_dir = os.path.join(track_dir, "texture")
+            os.makedirs(ext_dir)
+            os.makedirs(tex_override_dir)
+
+            for fn in (
+                "scotkart_2_diff.dds",
+                "scotkart_2_nm.dds",
+                "scotkart_2_pbr_spec.dds",
+                "bim_roof_diff.dds",
+                "bim_roof_nm.dds",
+                "scotkart_0_diff.dds",
+                "other_stub.dds",
+                "real_embedded.dds",
+            ):
+                with open(os.path.join(ext_dir, fn), "wb") as f:
+                    f.write(b"DDS " + b"X" * 2048)
+
+            with open(os.path.join(tex_override_dir, "from_texture_dir.dds"), "wb") as f:
+                f.write(b"DDS " + b"T" * 4096)
+
+            cfg = os.path.join(ext_dir, "ext_config.ini")
+            with open(cfg, "w", encoding="utf-8") as f:
+                f.write(
+                    "[Material_PBR]\n"
+                    "Materials = MAT_TRACK_2\n"
+                    "TextureAlbedo = scotkart_2_diff.dds\n"
+                    "TextureNormal = scotkart_2_nm.dds\n"
+                    "TextureSpecular = scotkart_2_pbr_spec.dds\n"
+                    "\n"
+                    "[Material_PBR]\n"
+                    "Materials = MAT_BIM_ROOF\n"
+                    "TextureAlbedo = bim_roof_diff.dds\n"
+                    "TextureNormal = bim_roof_nm.dds\n"
+                    "\n"
+                    "[SHADER_REPLACEMENT_SKYLIGHT_0]\n"
+                    "ACTIVE = 1\n"
+                    "MATERIALS = MAT_SKYLIGHT_0\n"
+                    "CAST_SHADOWS = 0\n"
+                    "RESOURCE_0 = txDiffuse, scotkart_0_diff.dds\n"
+                    "RESOURCE_1 = txMaps, embedded_maps.dds\n"
+                )
+
+            rules = convert_track.csp_shader_replacements(track_dir, root)
+            self.assertEqual(len(rules), 3)
+
+            known = {
+                "scotkart_2_diff.dds": "scotkart_2_diff.dds",
+                "scotkart_2_nm.dds": "scotkart_2_nm.dds",
+                "scotkart_0_diff.dds": "scotkart_0_diff.dds",
+                "bim_roof_diff.dds": "bim_roof_diff.dds",
+                "embedded_maps.dds": "embedded_maps.dds",
+            }
+            embedded_sizes = {
+                "scotkart_2_diff.dds": 136,
+                "scotkart_2_nm.dds": 136,
+                "scotkart_0_diff.dds": 136,
+                "bim_roof_diff.dds": 2048,
+                "embedded_maps.dds": 1024,
+            }
+            extra_files = {}
+
+            def _mat(name, shader="ksPerPixelMultiMap_NMDetail", textures=None, props=None):
+                m = kn5.Material()
+                m.name = name
+                m.shader = shader
+                m.blend = 0
+                m.alpha_tested = 0
+                m.depth_mode = 0
+                m.props = dict(props or {"useDetail": 1.0})
+                m.textures = dict(textures or {})
+                return m
+
+            track_mat = _mat(
+                "MAT_TRACK_2",
+                textures={
+                    "txDiffuse": "scotkart_2_diff.dds",
+                    "txNormal": "scotkart_2_nm.dds",
+                    "txMaps": "scotkart_2_maps.dds",
+                    "txDetail": "detail_kart_surface.dds",
+                },
+            )
+            eff_track, _, changed = convert_track.apply_csp_shader_replacements(
+                track_mat, "VIS_WOOD_001", True, rules,
+                known_textures=known, extra_files=extra_files,
+                embedded_sizes=embedded_sizes,
+            )
+            self.assertTrue(changed)
+            self.assertEqual(eff_track.shader, "fuPBR")
+            self.assertEqual(eff_track.textures["txDiffuse"], "scotkart_2_diff.dds")
+            self.assertEqual(eff_track.textures["txNormal"], "scotkart_2_nm.dds")
+            self.assertEqual(eff_track.textures["txMaps"], "scotkart_2_pbr_spec.dds")
+            self.assertFalse(bake_layers.wants_bake({
+                "shader": eff_track.shader,
+                "props": eff_track.props,
+                "textures": eff_track.textures,
+            }))
+            self.assertEqual(
+                extra_files["scotkart_2_diff.dds"],
+                os.path.join(ext_dir, "scotkart_2_diff.dds"),
+            )
+            self.assertNotIn("csp_scotkart_2_diff.dds", extra_files)
+
+            roof_mat = _mat(
+                "MAT_BIM_ROOF",
+                shader="ksPerPixel",
+                textures={"txDiffuse": "bim_roof_diff.dds"},
+                props={},
+            )
+            eff_roof, _, changed = convert_track.apply_csp_shader_replacements(
+                roof_mat, "VIS_BIM_ROOF", True, rules,
+                known_textures=known, extra_files=extra_files,
+                embedded_sizes=embedded_sizes,
+            )
+            self.assertTrue(changed)
+            self.assertEqual(eff_roof.shader, "fuPBR")
+            self.assertEqual(eff_roof.textures["txDiffuse"], "csp_bim_roof_diff.dds")
+            self.assertEqual(eff_roof.textures["txNormal"], "bim_roof_nm.dds")
+            self.assertIn("bim_roof_nm.dds", extra_files)
+
+            sky_mat = _mat(
+                "MAT_SKYLIGHT_0",
+                shader="ksPerPixel",
+                textures={"txDiffuse": "old.dds"},
+                props={},
+            )
+            eff_sky, eff_cs, changed = convert_track.apply_csp_shader_replacements(
+                sky_mat, "VIS_SKY", True, rules,
+                known_textures=known, extra_files=extra_files,
+                embedded_sizes=embedded_sizes,
+            )
+            self.assertTrue(changed)
+            self.assertFalse(eff_cs)
+            self.assertEqual(eff_sky.textures["txDiffuse"], "scotkart_0_diff.dds")
+            self.assertEqual(eff_sky.textures["txMaps"], "embedded_maps.dds")
+            self.assertEqual(
+                extra_files["scotkart_0_diff.dds"],
+                os.path.join(ext_dir, "scotkart_0_diff.dds"),
+            )
+
+            tex_dir = os.path.join(root, "out_textures")
+            os.makedirs(tex_dir)
+            with open(os.path.join(tex_dir, "other_stub.dds"), "wb") as f:
+                f.write(b"DDS " + b"0" * 132)
+            with open(os.path.join(tex_dir, "real_embedded.dds"), "wb") as f:
+                f.write(b"DDS " + b"R" * 1024)
+            with open(os.path.join(tex_dir, "from_texture_dir.dds"), "wb") as f:
+                f.write(b"DDS " + b"R" * 1024)
+
+            names = {
+                "other_stub.dds": "other_stub.dds",
+                "real_embedded.dds": "real_embedded.dds",
+                "from_texture_dir.dds": "from_texture_dir.dds",
+            }
+            replaced = convert_track.loose_textures(track_dir, tex_dir, names)
+            self.assertEqual(replaced, 2)
+            self.assertGreater(os.path.getsize(os.path.join(tex_dir, "other_stub.dds")), 2000)
+            self.assertEqual(os.path.getsize(os.path.join(tex_dir, "real_embedded.dds")), 1028)
+            self.assertGreater(os.path.getsize(os.path.join(tex_dir, "from_texture_dir.dds")), 4000)
+
 
 if __name__ == "__main__":
     unittest.main()

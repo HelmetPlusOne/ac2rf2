@@ -8,6 +8,10 @@ Converted tracks are automatically packaged into MAS archives and an `.rfcmp` co
 
 ## Changelog
 
+### TBD
+
+- **CSP `[Material_PBR]` & `extension/` stub textures**: Parses `[Material_PBR]` (`TextureAlbedo`/`TextureNormal`/`TextureSpecular`) and shorthand `RESOURCE_n = txSlot, file` bindings in `ext_config.ini`, replacing tiny embedded KN5 placeholder stubs (e.g. 4×4 grey DDS on `rsr_scotkart_remaster`) in-place from `extension/`.
+
 ### 3 Dec 2026
 
 - **AIW path, corridor, start-grid & pitlane rewrite**: Rewrote AIW generation with right-hand `wp_perp`/`wp_normal`/`wp_oriantation`, strict corridors, C2 minimum-curvature `FASTEST` & `LEFT`/`RIGHT` launch lanes, side-road spike filtering, 3D wall raycasting, duplicate `surfaces.ini` handling, scaled `FuelUse`, and clean staggered pit lanes.
