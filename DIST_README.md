@@ -130,7 +130,11 @@ This package includes third-party software components:
 
 | Component | Path | License |
 | :--- | :--- | :--- |
-| **Blender 3.6 LTS** | `blender\` | **GNU GPL v2 or later** — Blender Foundation (https://www.blender.org). |
-| **rF2 GMT Exporter** | `blender\3.6\scripts\addons\io_rf2_gmt_release\` | **GNU GPL v2 or later** — Studio 397 (https://forum.studio-397.com). |
+| **Blender 3.6 LTS** | `blender\` | GNU GPL v2 or later (with GPL-3.0-compatible third-party libraries). Full license texts are included in tools\blender\copyright.txt and tools\blender\license\ (see THIRD-PARTY-LICENSES.txt). Source: https://www.blender.org/ |
+| **rF2 GMT Exporter** | `blender\3.6\scripts\addons\io_rf2_gmt_release\` | Authored by rFactor2 IO Group (distributed via the Studio-397 community forum: https://forum.studio-397.com/index.php?threads/blender-rfactor2-export-scripts.74821/). Shipped without a separate license file; check the author's terms before redistributing. |
 
 This converter is licensed under the GNU General Public License v3 (see `LICENSE`).
+
+## Warning
+
+**Converted tracks are derivative works containing copyrighted assets from the original track, and conversion grants no license or distribution rights. They are strictly for personal, non-commercial use; do not upload, share, or redistribute converted content without explicit permission from the original copyright holders (unless expressly permitted by the source track's license).**
