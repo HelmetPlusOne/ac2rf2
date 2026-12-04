@@ -24,6 +24,19 @@ DEFAULT_TEXTURE_SCALE = 1.0
 DEFAULT_TEXTURE_SCALE_MIN_SIZE = 1024
 DEFAULT_ROAD_SMOOTHNESS = 0.0
 DEFAULT_MESH_COARSENING = 0.0
+DEFAULT_AIW_NARROW_MODE = "auto"
+VALID_AIW_NARROW_MODES = ("auto", "on", "off")
+
+
+def validate_aiw_narrow_mode(mode):
+    """Validate aiw_narrow_mode ('auto', 'on', or 'off')."""
+    val = str(mode).strip().lower()
+    if val not in VALID_AIW_NARROW_MODES:
+        raise ValueError(
+            "aiw_narrow_mode must be one of %s, got %r"
+            % (", ".join(VALID_AIW_NARROW_MODES), mode)
+        )
+    return val
 
 DEFAULT_AC_SURFACES_INI = """[SURFACE_0]
 KEY=ROAD
@@ -469,6 +482,8 @@ def load_config(base_dir=None):
         "road_smooth_sigma": road_smoothness_to_sigma(DEFAULT_ROAD_SMOOTHNESS),
         "mesh_coarsening": DEFAULT_MESH_COARSENING,
         "mesh_coarsening_source": "default",
+        "aiw_narrow_mode": DEFAULT_AIW_NARROW_MODE,
+        "aiw_narrow_mode_source": "default",
         "rf2_dir": None,
         "rf2_dir_source": "default",
     }
@@ -542,6 +557,10 @@ def load_config(base_dir=None):
             )
         result["mesh_coarsening"] = coarsening
         result["mesh_coarsening_source"] = "ini"
+    if parser.has_option("track", "aiw_narrow_mode"):
+        raw = parser.get("track", "aiw_narrow_mode").strip()
+        result["aiw_narrow_mode"] = validate_aiw_narrow_mode(raw)
+        result["aiw_narrow_mode_source"] = "ini"
     if parser.has_section("paths"):
         for opt in ("rf2", "rf2_dir", "rfactor2"):
             if parser.has_option("paths", opt):

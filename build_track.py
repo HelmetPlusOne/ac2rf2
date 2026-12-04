@@ -277,6 +277,8 @@ def main():
                     help="road surface smoothing in [0.0, 1.0] mapped to sigma in [0m, 8m] (0 disables, 0.5 -> 4m moderate, 1.0 -> 8m max; overrides ac2rf2.ini)")
     ap.add_argument("--mesh-coarsening", type=float, default=None,
                     help="deterministic Blender mesh coarsening in [0.0, 1.0] (0.0 disables, 1.0 strongest safe coarsening; overrides ac2rf2.ini [track] mesh_coarsening)")
+    ap.add_argument("--aiw-narrow-mode", choices=("auto", "on", "off"), default=None,
+                    help="narrow/tight-track AIW mode: auto (default), on, or off (overrides ac2rf2.ini [track] aiw_narrow_mode)")
     args = ap.parse_args()
     global TOTAL_STEPS
     TOTAL_STEPS = 8 if args.package else 7
@@ -308,6 +310,10 @@ def main():
             args.mesh_coarsening = steam_paths.validate_mesh_coarsening(args.mesh_coarsening)
         except ValueError as exc:
             raise SystemExit("--mesh-coarsening: %s" % exc)
+    if args.aiw_narrow_mode is None:
+        args.aiw_narrow_mode = config["aiw_narrow_mode"]
+    else:
+        args.aiw_narrow_mode = steam_paths.validate_aiw_narrow_mode(args.aiw_narrow_mode)
     # Every step is a process of its own that finds the games through
     # steam_paths, which reads these, so they are set before anything imports it.
     if args.rf2:
@@ -345,7 +351,8 @@ def main():
                              texture_scale=args.texture_scale,
                              texture_scale_min_size=args.texture_scale_min_size,
                              road_smoothness=args.road_smoothness,
-                             mesh_coarsening=args.mesh_coarsening):
+                             mesh_coarsening=args.mesh_coarsening,
+                             aiw_narrow_mode=args.aiw_narrow_mode):
         raise SystemExit(1)
     print("\nconverting %s" % track)
 
@@ -375,7 +382,8 @@ def main():
                   "--jobs", str(args.jobs)))
 
     step(4, "waypoints, grid and pit lane")
-    run(stage_cmd("make_aiw.py", args.track_dir, os.path.join(out, track + ".AIW"), *lay))
+    run(stage_cmd("make_aiw.py", args.track_dir, os.path.join(out, track + ".AIW"),
+                  "--narrow-mode", args.aiw_narrow_mode, *lay))
 
     step(5, "trackside cameras")
     run(stage_cmd("make_cam.py", args.track_dir, os.path.join(out, track + ".cam"),
