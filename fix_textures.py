@@ -112,13 +112,16 @@ def expected_dds_bytes(w, h, fourcc, mips):
 # games often ship PNGs or JPEGs that way. rF2 reads only real DDS and draws
 # the rest flat blue (ek_nagao: every texture is a PNG).
 IMAGE_MAGIC = ((b"\x89PNG", ".png"), (b"\xff\xd8\xff", ".jpg"),
-               (b"BM", ".bmp"), (b"GIF8", ".gif"))
+               (b"BM", ".bmp"), (b"GIF8", ".gif"),
+               (b"II*\x00", ".tif"), (b"MM\x00*", ".tif"))
 
 
 def image_kind(path):
     """The real extension of a non-DDS image hiding behind a .dds name."""
     with open(path, "rb") as f:
-        head = f.read(8)
+        head = f.read(12)
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return ".webp"
     for magic, ext in IMAGE_MAGIC:
         if head.startswith(magic):
             return ext

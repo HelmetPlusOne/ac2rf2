@@ -63,7 +63,7 @@ BACKDROP_RADIUS = 1000.0
 ALONG_LAP = 0.75
 LAP_REACH = 25.0
 # Real images rather than DDS; see texture_filenames.
-IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".bmp", ".gif")
+IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff")
 
 
 def texture_alpha_stats(kn5_paths, sizes_out=None):

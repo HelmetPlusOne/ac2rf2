@@ -2419,6 +2419,44 @@ class Kn5Tests(unittest.TestCase):
             if -10.0 <= a[0] <= 10.0:
                 self.assertGreater(abs(a[2]), 1.8)
 
+    def test_webp_and_tiff_textures_map_to_dds_and_detect_magic(self):
+        import convert_track
+        import fix_textures
+
+        mapped = convert_track.texture_filenames([
+            "dor.webp",
+            "Daek-155_70R12C-104_101N-MS-2.w1220.h1220.fill.webp",
+            "sign.tif",
+            "wall.TIFF",
+        ])
+        self.assertEqual(mapped["dor.webp"], "dor.dds")
+        self.assertTrue(
+            mapped["Daek-155_70R12C-104_101N-MS-2.w1220.h1220.fill.webp"].endswith(".dds")
+        )
+        self.assertEqual(mapped["sign.tif"], "sign.dds")
+        self.assertEqual(mapped["wall.TIFF"], "wall.dds")
+
+        with tempfile.TemporaryDirectory() as td:
+            webp_p = os.path.join(td, "dor.dds")
+            with open(webp_p, "wb") as f:
+                f.write(b"RIFF\x24\x00\x00\x00WEBPVP8 \x00\x00\x00\x00")
+            self.assertEqual(fix_textures.image_kind(webp_p), ".webp")
+
+            tif_le = os.path.join(td, "sign.dds")
+            with open(tif_le, "wb") as f:
+                f.write(b"II*\x00\x08\x00\x00\x00\x00\x00\x00\x00")
+            self.assertEqual(fix_textures.image_kind(tif_le), ".tif")
+
+            tif_be = os.path.join(td, "wall.dds")
+            with open(tif_be, "wb") as f:
+                f.write(b"MM\x00*\x00\x00\x00\x08\x00\x00\x00\x00")
+            self.assertEqual(fix_textures.image_kind(tif_be), ".tif")
+
+            wav_p = os.path.join(td, "sound.dds")
+            with open(wav_p, "wb") as f:
+                f.write(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+            self.assertIsNone(fix_textures.image_kind(wav_p))
+
 
 if __name__ == "__main__":
     unittest.main()
