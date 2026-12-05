@@ -64,7 +64,17 @@ def read_cameras(data_dir):
             lines = f.readlines()
         first = next((i for i, line in enumerate(lines)
                       if line.lstrip().startswith("[")), len(lines))
-        cp.read_string("".join(lines[first:]), source=path)
+        # AC's own INI reader ignores stray non-key lines (such as decorative
+        # "-----" dividers in lutech_karting's Cameras.ini), whereas Python's
+        # configparser raises ParsingError on any non-section line without '='.
+        cleaned = []
+        for line in lines[first:]:
+            s = line.lstrip()
+            if not s or s.startswith(("#", ";", "//")):
+                continue
+            if s.startswith("[") or "=" in s:
+                cleaned.append(s)
+        cp.read_string("".join(cleaned), source=path)
         for sec in cp.sections():
             if not sec.startswith("CAMERA_"):
                 continue

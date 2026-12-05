@@ -2457,6 +2457,59 @@ class Kn5Tests(unittest.TestCase):
                 f.write(b"RIFF\x24\x00\x00\x00WAVEfmt ")
             self.assertIsNone(fix_textures.image_kind(wav_p))
 
+    def test_make_cam_and_read_ini_ignore_stray_divider_lines(self):
+        import convert_track
+        import make_cam
+
+        with tempfile.TemporaryDirectory() as td:
+            cam_path = os.path.join(td, "cameras.ini")
+            with open(cam_path, "w", encoding="utf-8") as f:
+                f.write(
+                    "[HEADER]\nVERSION=3\n\n"
+                    "[CAMERA_0]\nNAME=CAM0\nPOSITION=1,2,3\nFORWARD=0,0,1\nUP=0,1,0\n"
+                    "MIN_FOV=30\nMAX_FOV=30\n\n"
+                    "-------------------------------------------------------------------------------------\n\n"
+                    "[CAMERA_1]\nNAME=CAM1\nPOSITION=4,5,6\nFORWARD=1,0,0\nUP=0,1,0\n"
+                )
+            cams = make_cam.read_cameras(td)
+            self.assertEqual(len(cams), 2)
+            self.assertEqual(cams[0]["pos"], [-1.0, 2.0, 3.0])
+            self.assertEqual(cams[1]["pos"], [-4.0, 5.0, 6.0])
+
+            ini = convert_track.read_ini(cam_path)
+            self.assertEqual(ini["CAMERA_1"]["NAME"], "CAM1")
+
+    def test_make_aiw_collect_captures_unmatched_physical_floor_as_fallback_road(self):
+        import make_aiw
+        import convert_track
+
+        ident = [1.0, 0.0, 0.0, 0.0,
+                 0.0, 1.0, 0.0, 0.0,
+                 0.0, 0.0, 1.0, 0.0,
+                 0.0, 0.0, 0.0, 1.0]
+
+        def _mesh(name):
+            return types.SimpleNamespace(
+                name=name, type=2, parent=None, matrix=ident,
+                raw=None, vertex_count=3,
+                verts=[(0.0, 0.0, 0.0), (5.0, 0.0, 0.0), (0.0, 0.0, 5.0)],
+                indices=[0, 1, 2],
+            )
+
+        fake_kn5 = types.SimpleNamespace(
+            walk=lambda: [_mesh("1FLOOR0"), _mesh("1WALL0"), _mesh("1OUT0"), _mesh("1PIT0")]
+        )
+        valid = {"ROAD", "PIT"}
+        known = {"ROAD", "PIT", "OUT"} | set(convert_track.SURFACE_MAP.keys())
+        road = make_aiw.TriangleBuffer()
+        solid = make_aiw.TriangleBuffer()
+        unmatched = make_aiw.TriangleBuffer()
+        make_aiw.collect(fake_kn5, valid, road, solid,
+                         unmatched_road=unmatched, known_keys=known)
+        self.assertEqual(len(solid), 4)
+        self.assertEqual(len(road), 1)
+        self.assertEqual(len(unmatched), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

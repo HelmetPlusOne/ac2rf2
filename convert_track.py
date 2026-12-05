@@ -1903,11 +1903,19 @@ def read_ini(path):
     except FileNotFoundError:
         return cp
     # AC's own INI reader ignores preamble lines before the first [SECTION]
-    # (e.g. Riverside's surfaces.ini starts with a bare "V1.0" line), whereas
-    # Python's configparser raises MissingSectionHeaderError.
+    # (e.g. Riverside's surfaces.ini starts with a bare "V1.0" line) and stray
+    # divider lines without '=' (e.g. "-----"), whereas Python's configparser
+    # raises MissingSectionHeaderError or ParsingError.
     first = next((i for i, line in enumerate(lines)
                   if line.lstrip().startswith("[")), len(lines))
-    cp.read_string("".join(lines[first:]), source=path)
+    cleaned = []
+    for line in lines[first:]:
+        s = line.lstrip()
+        if not s or s.startswith(("#", ";", "//")):
+            continue
+        if s.startswith("[") or "=" in s:
+            cleaned.append(s)
+    cp.read_string("".join(cleaned), source=path)
     return cp
 
 

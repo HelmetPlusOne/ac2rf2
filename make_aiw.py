@@ -292,12 +292,23 @@ def fallback_grid_starts(starts, pits=(), hotlaps=(), wps=(), max_wp_spots=8):
     return generated, "waypoints"
 
 
-def collect(k, valid_keys=None, road=None, solid=None, hotlaps=None):
+_UNMATCHED_NON_ROAD_PREFIXES = (
+    "WALL", "BARRIER", "FENCE", "TYRE", "TIRE", "GUARD", "ARMCO",
+    "COLL", "CONE", "POST", "POLE", "ROOF", "CEIL",
+)
+
+
+def collect(k, valid_keys=None, road=None, solid=None, hotlaps=None,
+            unmatched_road=None, known_keys=None):
     """Split the model into spawn markers, collidable surfaces and drivable ones.
 
     Which surfaces count as drivable comes from AC's own surfaces file, where
     each one is flagged valid or not. Matching on the name "ROAD" only works on
     tracks that happen to use it; real circuits use names like ASPHNEW or RDOLD.
+
+    When ``unmatched_road`` and ``known_keys`` are supplied, physical meshes
+    whose surface name matches neither ``surfaces.ini`` nor standard wall/off-road
+    keys (e.g. ``1FLOOR0`` on ``lutech_karting``) are collected as fallback road.
     """
     starts, pits = [], []
     road = TriangleBuffer() if road is None else road
@@ -323,11 +334,20 @@ def collect(k, valid_keys=None, road=None, solid=None, hotlaps=None):
                 drivable = any(stripped.startswith(k) for k in valid_keys)
             else:
                 drivable = "ROAD" in up
+            is_unmatched_road = (
+                unmatched_road is not None
+                and not drivable
+                and known_keys is not None
+                and not any(stripped.startswith(kk) for kk in known_keys)
+                and not any(stripped.startswith(p) for p in _UNMATCHED_NON_ROAD_PREFIXES)
+            )
             m = world_matrix(n)
             for records in mesh_triangles(n, m):
                 solid.extend(records)
                 if drivable:
                     road.extend(records)
+                elif is_unmatched_road:
+                    unmatched_road.extend(records)
 
     starts.sort(key=_marker_sort_key)
     pits.sort(key=_marker_sort_key)
@@ -2736,10 +2756,15 @@ def build(track_dir, out_path, layout, narrow_mode=DEFAULT_NARROW_MODE):
     valid = {convert_track.key_stem(key) for key, info in surf.items()
              if info["valid"]} - {""}
     paved_keys = paved_surface_keys(surf, convert_track.key_stem)
+    known_keys = (
+        {convert_track.key_stem(key) for key in surf}
+        | set(convert_track.SURFACE_MAP.keys())
+    ) - {""}
     print("drivable surface keys: %s (paved: %s)"
           % (", ".join(sorted(valid)), ", ".join(sorted(paved_keys))))
     starts, pits, hotlaps = [], [], []
     road, paved_road, solid = TriangleBuffer(), TriangleBuffer(), TriangleBuffer()
+    unmatched_road = TriangleBuffer()
     for path in paths:
         _memory_log(diagnostics, "model collection start",
                     "file=%s bytes=%d" % (os.path.basename(path),
@@ -2767,7 +2792,8 @@ def build(track_dir, out_path, layout, narrow_mode=DEFAULT_NARROW_MODE):
         solid_before, road_before = len(solid), len(road)
         if has_phys:
             k = KN5(path, geometry=True, placement=placed.get(path))
-            collect(k, valid, road, solid)
+            collect(k, valid, road, solid,
+                    unmatched_road=unmatched_road, known_keys=known_keys)
             if paved_keys != valid:
                 collect(k, paved_keys, paved_road, TriangleBuffer())
             del k
@@ -2777,6 +2803,15 @@ def build(track_dir, out_path, layout, narrow_mode=DEFAULT_NARROW_MODE):
             "file=%s solid_triangles=%d road_triangles=%d" %
             (os.path.basename(path), len(solid) - solid_before,
              len(road) - road_before))
+    if len(paved_road) == 0 and len(unmatched_road) > 0:
+        paved_road = unmatched_road
+        if len(road) == 0:
+            road = unmatched_road
+        else:
+            road.data.extend(unmatched_road.data)
+        print("using unmatched physical non-wall mesh(es) as paved road (%d tris)"
+              % len(unmatched_road))
+    del unmatched_road
     starts.sort(key=_marker_sort_key)
     pits.sort(key=_marker_sort_key)
     hotlaps.sort(key=_marker_sort_key)
