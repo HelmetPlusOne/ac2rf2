@@ -2466,14 +2466,15 @@ class Kn5Tests(unittest.TestCase):
             with open(cam_path, "w", encoding="utf-8") as f:
                 f.write(
                     "[HEADER]\nVERSION=3\n\n"
-                    "[CAMERA_0]\nNAME=CAM0\nPOSITION=1,2,3\nFORWARD=0,0,1\nUP=0,1,0\n"
+                    "[CAMERA_0]\nNAME=CAM0\nPOSITION=1,2,-10.5DZ104\nFORWARD=0,0,1\nUP=0,1,0\n"
                     "MIN_FOV=30\nMAX_FOV=30\n\n"
                     "-------------------------------------------------------------------------------------\n\n"
                     "[CAMERA_1]\nNAME=CAM1\nPOSITION=4,5,6\nFORWARD=1,0,0\nUP=0,1,0\n"
+                    "[CAMERA_2]\nNAME=BAD\nPOSITION=bad,val,here\nFORWARD=1,0,0\nUP=0,1,0\n"
                 )
             cams = make_cam.read_cameras(td)
             self.assertEqual(len(cams), 2)
-            self.assertEqual(cams[0]["pos"], [-1.0, 2.0, 3.0])
+            self.assertEqual(cams[0]["pos"], [-1.0, 2.0, -10.5])
             self.assertEqual(cams[1]["pos"], [-4.0, 5.0, 6.0])
 
             ini = convert_track.read_ini(cam_path)

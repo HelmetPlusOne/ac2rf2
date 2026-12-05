@@ -50,8 +50,29 @@ BODY = """TrackingCam={name}
 """
 
 
+_FLOAT_PREFIX_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+
+
+def _parse_float(tok, default=None):
+    """Parse a float like AC's C++ atof/strtod (tolerating trailing typo chars)."""
+    s = ("" if tok is None else str(tok)).strip()
+    if not s:
+        if default is not None:
+            return float(default)
+        raise ValueError("empty float")
+    try:
+        return float(s)
+    except ValueError:
+        m = _FLOAT_PREFIX_RE.match(s)
+        if m:
+            return float(m.group(0))
+        if default is not None:
+            return float(default)
+        raise
+
+
 def vec(s):
-    return [float(v) for v in s.replace(",", " ").split()]
+    return [_parse_float(v) for v in s.replace(",", " ").split()]
 
 
 def read_cameras(data_dir):
@@ -82,17 +103,24 @@ def read_cameras(data_dir):
             if "POSITION" not in c or "FORWARD" not in c:
                 continue
             # mirrored to match the geometry, which flips handedness
-            pos = vec(c["POSITION"])
-            fwd = vec(c["FORWARD"])
-            up = vec(c.get("UP", "0,1,0"))
+            try:
+                pos = vec(c["POSITION"])
+                fwd = vec(c["FORWARD"])
+                up = vec(c.get("UP", "0,1,0"))
+                if len(pos) < 3 or len(fwd) < 3 or len(up) < 3:
+                    raise ValueError("camera vector needs 3 components")
+            except ValueError as exc:
+                print("skipping malformed camera %s/%s (%s)"
+                      % (os.path.basename(path), sec, exc))
+                continue
             out.append({
                 "pos": [-pos[0], pos[1], pos[2]],
                 "fwd": [-fwd[0], fwd[1], fwd[2]],
                 "up": [-up[0], up[1], up[2]],
-                "fov_min": float(c.get("MIN_FOV", 30) or 30),
-                "fov_max": float(c.get("MAX_FOV", 30) or 30),
-                "near": float(c.get("NEAR_PLANE", 1.05) or 1.05),
-                "far": float(c.get("FAR_PLANE", 3000) or 3000),
+                "fov_min": _parse_float(c.get("MIN_FOV"), 30.0),
+                "fov_max": _parse_float(c.get("MAX_FOV"), 30.0),
+                "near": _parse_float(c.get("NEAR_PLANE"), 1.05),
+                "far": _parse_float(c.get("FAR_PLANE"), 3000.0),
                 "src": "%s/%s" % (os.path.basename(path), sec),
             })
     return out
