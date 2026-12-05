@@ -2228,6 +2228,50 @@ class Kn5Tests(unittest.TestCase):
             self.assertIn("MeshFile=mini_poste_se__al_2.gmt", scn)
             self.assertNotIn("\uffc3", scn)
 
+    def test_backwards_grid_and_wall_aware_pit_bay(self):
+        import math
+        import make_aiw
+
+        wps = []
+        for i in range(20):
+            wps.append((10.0 - i * 1.5, 0.0, 14.0, 2.0))
+        for i in range(20):
+            wps.append((-18.5 + i * 1.5, 0.0, -14.0, 2.0))
+
+        backwards = [((8.0 - i * 2.0, 0.0, 14.0), -math.pi / 2.0, "AC_START_%d" % i) for i in range(6)]
+        fixed = make_aiw.normalize_start_grid_order(backwards, wps)
+        self.assertLess(fixed[0][0][0], fixed[-1][0][0])
+        self.assertEqual(make_aiw.normalize_start_grid_order(fixed, wps), fixed)
+
+        class _BayGround:
+            def on_road(self, x, z):
+                return (-20.0 <= x <= 12.0 and 12.0 <= z <= 15.8) or (-11.0 <= x <= 9.0 and 16.0 <= z <= 23.8)
+            def height(self, x, z, ref=0.0):
+                return ref
+
+        class _BayWall:
+            def raycast(self, x, y, z, dx, dz, max_dist=20.0):
+                d = 0.0
+                while d <= max_dist:
+                    px, pz = x + dx * d, z + dz * d
+                    if 15.8 <= pz <= 16.0 and not (-10.5 <= px <= -7.5):
+                        return max(0.0, d)
+                    if pz >= 24.0 or (pz > 16.0 and (px <= -11.5 or px >= 10.0)):
+                        return max(0.0, d)
+                    d += 0.25
+                return max_dist
+
+        on_track_pits = [((8.0 - i * 2.0, 0.0, 14.0), -math.pi / 2.0, "AC_PIT_%d" % i) for i in range(6)]
+        pl = make_aiw.pitlane_from_ac(
+            on_track_pits, wps, _BayGround(), wall_probe=_BayWall(), is_open=False,
+        )
+        self.assertIsNotNone(pl)
+        self.assertTrue(pl.get("from_bay"))
+        for bx, _by, bz, _byaw in pl["boxes"]:
+            self.assertGreaterEqual(bz, 17.5)
+            self.assertLessEqual(bz, 23.0)
+        self.assertNotIn(pl["entry"], (0, 1))
+
 
 if __name__ == "__main__":
     unittest.main()

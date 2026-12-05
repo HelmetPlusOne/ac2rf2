@@ -10,6 +10,7 @@ Converted tracks are automatically packaged into MAS archives and an `.rfcmp` co
 
 ### TBD
 
+- **Wall-aware off-track pit bays & grid order**: Detects wall-accessible off-track pit bays when `AC_PIT_*` sit on the starting straight (never jumping pit lanes across barrier walls) and reverses backwards-numbered `AC_START_*` grids (e.g. `nowon_jump_indoor_kart`).
 - **Non-ASCII mesh/GMT filename fix**: Restricted Blender GMT sanitization and staged GMT/venue/instance names to pure ASCII, preventing mangled or non-ASCII `.gmt` filenames from accented AC node names (e.g. `señal` in `grand_valley_speedway_LL`).
 - **Narrow-track AIW mode & multi-level pit lane (`aiw_narrow_mode`)**: Added `[track] aiw_narrow_mode` (`auto`/`on`/`off`) for tight kart/rally tracks (finer spacing, center-biased line, scaled `LaneSpacing`/launch hold, curvature `wp_test_speed`), plus AC `pit_lane.ai` support with 3D height-aware pit matching.
 - **CSP `[Material_PBR]` & `extension/` stub textures**: Parses `[Material_PBR]` (`TextureAlbedo`/`TextureNormal`/`TextureSpecular`) and shorthand `RESOURCE_n = txSlot, file` bindings in `ext_config.ini`, replacing tiny embedded KN5 placeholder stubs (e.g. 4×4 grey DDS on `rsr_scotkart_remaster`) in-place from `extension/`.

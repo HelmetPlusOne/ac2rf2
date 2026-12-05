@@ -2202,7 +2202,177 @@ def _pitlane_from_ac_spline(boxes, wps, ground, pit_ai_pts):
     }
 
 
-def pitlane_from_ac(pits, wps, ground, pit_ai_pts=None):
+def _wall_blocks_segment(wall_probe, x0, y0, z0, x1, z1, pad=0.35):
+    """Return True when ``wall_probe`` detects a solid wall between two XZ points."""
+    if wall_probe is None:
+        return False
+    dx, dz = x1 - x0, z1 - z0
+    dist = math.hypot(dx, dz)
+    if dist < 0.5:
+        return False
+    hit = wall_probe.raycast(x0, y0, z0, dx / dist, dz / dist, max_dist=dist)
+    return hit < dist - pad
+
+
+def normalize_start_grid_order(starts, wps):
+    """Ensure ``starts[0]`` (GridIndex=0 / P1) sits at the front of the grid."""
+    if len(starts) < 2 or len(wps) < 4:
+        return starts
+    n = len(wps)
+    i0 = _nearest_main_wp(starts[0][0], wps)
+    i1 = _nearest_main_wp(starts[-1][0], wps)
+    w0 = wps[i0]
+    w1 = wps[(i0 + 1) % n]
+    fx, fz = w1[0] - w0[0], w1[2] - w0[2]
+    fl = math.hypot(fx, fz) or 1.0
+    fx, fz = fx / fl, fz / fl
+    gx = starts[-1][0][0] - starts[0][0][0]
+    gz = starts[-1][0][2] - starts[0][0][2]
+    gl = math.hypot(gx, gz)
+    if gl > 1.0:
+        dot = (gx * fx + gz * fz) / gl
+        fwd_steps = (i1 - i0) % n
+        if dot > 0.35 and 0 < fwd_steps < n // 3:
+            print("reversed backwards AC_START grid order so GridIndex=0 is at the front")
+            return list(reversed(starts))
+    return starts
+
+
+def _pitlane_in_offtrack_bay(wps, ground, wall_probe, n_boxes):
+    """Place pit lane and pit boxes inside a wall-accessible off-track pit bay."""
+    n = len(wps)
+    if n < 12 or wall_probe is None:
+        return None
+
+    def _min_main_clr(px, py, pz):
+        best = 1e9
+        for wx, wy, wz, wh in wps:
+            if abs(wy - py) <= 2.5:
+                d = math.hypot(px - wx, pz - wz) - float(wh)
+                if d < best:
+                    best = d
+        return best
+
+    openings = []
+    for i in range(n):
+        x, y, z, wh = wps[i]
+        nx, _, nz, _ = wps[(i + 1) % n]
+        fx, fz = nx - x, nz - z
+        fl = math.hypot(fx, fz) or 1.0
+        fx, fz = fx / fl, fz / fl
+        rx, rz = rf2_right_xz(fx, fz)
+        for side in (1.0, -1.0):
+            dx, dz = rx * side, rz * side
+            w_hit = wall_probe.raycast(x, y, z, dx, dz, max_dist=10.0)
+            if w_hit < 5.5:
+                continue
+            bx, bz = x + dx * 4.5, z + dz * 4.5
+            bx2, bz2 = x + dx * 6.5, z + dz * 6.5
+            if not (ground.on_road(bx, bz) and ground.on_road(bx2, bz2)):
+                continue
+            if _min_main_clr(bx, y, bz) < 1.5 or _min_main_clr(bx2, y, bz2) < 3.0:
+                continue
+            openings.append((i, side, dx, dz, fx, fz, w_hit))
+    if not openings:
+        return None
+
+    openings.sort(key=lambda o: (o[0] in (0, 1, n - 1), -o[6]))
+    door_i, side, dx, dz, fx, fz, w_hit = openings[0]
+    wx0, wy0, wz0, _wh0 = wps[door_i]
+
+    lane_depth = min(4.8, max(4.0, w_hit * 0.45))
+    box_depth = min(6.6, max(lane_depth + 1.8, min(w_hit - 1.8, w_hit * 0.65)))
+    cx, cz = wx0 + dx * lane_depth, wz0 + dz * lane_depth
+    cy = ground.height(cx, cz, wy0)
+
+    def _bay_reach(ux, uz, max_r=30.0):
+        w_lim = wall_probe.raycast(cx, cy, cz, ux, uz, max_dist=max_r)
+        lim = min(max_r, max(0.0, w_lim - 1.5))
+        reach = 0.0
+        d = 1.0
+        while d <= lim:
+            lx, lz = cx + ux * d, cz + uz * d
+            bx, bz = wx0 + dx * box_depth + ux * d, wz0 + dz * box_depth + uz * d
+            if not (ground.on_road(lx, lz) and ground.on_road(bx, bz)):
+                break
+            if _min_main_clr(lx, cy, lz) < 1.5 or _min_main_clr(bx, cy, bz) < 2.5:
+                break
+            if wall_probe.raycast(lx, cy, lz, dx, dz, max_dist=box_depth - lane_depth + 1.5) < (box_depth - lane_depth + 1.2):
+                break
+            reach = d
+            d += 1.0
+        return reach
+
+    r_fwd = _bay_reach(fx, fz)
+    r_bwd = _bay_reach(-fx, -fz)
+    if r_fwd + r_bwd < 4.0:
+        return None
+
+    dir_x, dir_z = fx, fz
+    if r_bwd >= r_fwd:
+        u_start, u_end = -r_bwd, min(r_fwd, 0.5)
+    else:
+        u_start, u_end = max(-r_bwd, -0.5), r_fwd
+
+    bay_len = abs(u_end - u_start)
+    n_lane = max(4, int(round(bay_len / 3.0)) + 1)
+    door_entry = (door_i - 1) % n
+    door_exit = (door_i + 1) % n
+    door_x, door_z = wx0 + dx * 2.4, wz0 + dz * 2.4
+    door_y = ground.height(door_x, door_z, wy0)
+
+    raw_lane = [(door_x, door_y, door_z)]
+    for k in range(n_lane):
+        t = k / float(max(1, n_lane - 1))
+        u = u_start + (u_end - u_start) * t
+        lx, lz = cx + fx * u, cz + fz * u
+        raw_lane.append((lx, ground.height(lx, lz, cy), lz))
+    raw_lane.append((door_x + fx * 0.8, door_y, door_z + fz * 0.8))
+
+    lane = []
+    m = len(raw_lane)
+    for k, (lx, ly, lz) in enumerate(raw_lane):
+        if k < m - 1:
+            tx, tz = raw_lane[k + 1][0] - lx, raw_lane[k + 1][2] - lz
+        else:
+            tx, tz = lx - raw_lane[k - 1][0], lz - raw_lane[k - 1][2]
+        yaw = math.atan2(tx, tz) if math.hypot(tx, tz) > 1e-4 else math.atan2(dir_x, dir_z)
+        lane.append((lx, ly, lz, yaw))
+
+    count = max(4, min(MAX_PIT_SPOTS, n_boxes))
+    box_yaw = math.atan2(dir_x, dir_z)
+    boxes = []
+    for k in range(count):
+        t = (k + 0.5) / float(count)
+        u = u_start + (u_end - u_start) * t
+        bx = wx0 + dx * box_depth + fx * u
+        bz = wz0 + dz * box_depth + fz * u
+        by = ground.height(bx, bz, cy) + 0.05
+        boxes.append((bx, by, bz, box_yaw))
+
+    cross_sum = 0.0
+    for bx, _by, bz, _byaw in boxes:
+        near_l = min(lane, key=lambda lp: (lp[0] - bx) ** 2 + (lp[2] - bz) ** 2)
+        cross_sum += dir_x * (bz - near_l[2]) - dir_z * (bx - near_l[0])
+    pit_side = -1 if cross_sum > 0.5 else 1
+
+    print("pit lane in off-track bay: %d boxes, %d lane wps via doorway at wp %d "
+          "(entry wp %d, exit wp %d)"
+          % (len(boxes), len(lane), door_i, door_entry, door_exit))
+    return {
+        "entry": door_entry,
+        "exit": door_exit,
+        "lane": lane,
+        "boxes": boxes,
+        "garages": list(boxes),
+        "side": pit_side,
+        "from_ac": False,
+        "from_bay": True,
+    }
+
+
+def pitlane_from_ac(pits, wps, ground, pit_ai_pts=None, wall_probe=None,
+                    is_open=False):
     """Build the pit lane and garages from AC's own AC_PIT_* spawn dummies.
 
     When AC ships ``ai/pit_lane.ai`` matching the pit stalls, uses that exact
@@ -2232,6 +2402,18 @@ def pitlane_from_ac(pits, wps, ground, pit_ai_pts=None):
 
     def nearest(p):
         return _nearest_main_wp(p, wps)
+
+    if not is_open and wps:
+        box_main_dists = []
+        for bx, by, bz, _byaw in boxes:
+            wi = nearest((bx, by, bz))
+            wx, _wy, wz, wh = wps[wi]
+            box_main_dists.append(math.hypot(bx - wx, bz - wz) - float(wh))
+        med_clr = sorted(box_main_dists)[len(box_main_dists) // 2]
+        if med_clr < 0.5:
+            bay = _pitlane_in_offtrack_bay(wps, ground, wall_probe, len(boxes))
+            if bay is not None:
+                return bay
 
     entry, exit_ = nearest(boxes[0]), nearest(boxes[-1])
     # Ensure the pit row runs in the forward travel direction: trust explicit
@@ -2327,6 +2509,11 @@ def pitlane_from_ac(pits, wps, ground, pit_ai_pts=None):
                         ok = sum(
                             1 for u in u_samples
                             if ground.on_road(ox + rx * u + nx * vl, oz + rz * u + nz * vl)
+                            and not _wall_blocks_segment(
+                                wall_probe,
+                                ox + rx * u + nx * v_base, mid_b[1], oz + rz * u + nz * v_base,
+                                ox + rx * u + nx * vl, oz + rz * u + nz * vl,
+                            )
                             and (not require_clear
                                  or _clear_of_main(ox + rx * u + nx * vl, oz + rz * u + nz * vl))
                         )
@@ -2353,8 +2540,13 @@ def pitlane_from_ac(pits, wps, ground, pit_ai_pts=None):
                 for sign in (1.0, -1.0):
                     for off in PIT_PARALLEL_OFFSETS:
                         ok = sum(
-                            1 for bx, _by, bz, _byaw in boxes
+                            1 for bx, by, bz, _byaw in boxes
                             if ground.on_road(bx + nx * sign * off, bz + nz * sign * off)
+                            and not _wall_blocks_segment(
+                                wall_probe,
+                                bx, by, bz,
+                                bx + nx * sign * off, bz + nz * sign * off,
+                            )
                             and (not require_clear
                                  or _clear_of_main(bx + nx * sign * off, bz + nz * sign * off))
                         )
@@ -2630,7 +2822,6 @@ def build(track_dir, out_path, layout, narrow_mode=DEFAULT_NARROW_MODE):
         guide_pts, road_probe, probe, wall_probe, spacing=eff_spacing,
         all_road_probe=pit_road_probe, narrow=narrow_active,
     )
-    del wall_probe
 
     if grid is None:
         ground = ProbeGround(pit_road_probe, probe)
@@ -2668,15 +2859,20 @@ def build(track_dir, out_path, layout, narrow_mode=DEFAULT_NARROW_MODE):
 
     before = starts[0][0][1] if starts else 0.0
     starts = on_ground(starts)
+    starts = normalize_start_grid_order(starts, wps)
     pits = on_ground(pits)
     if starts:
         print("grid height %.2f -> %.2f (dropped onto the surface)"
               % (before, starts[0][0][1]))
 
     pl = (
-        pitlane_from_ac(pits, wps, ground, pit_ai_pts=pit_ai_pts)
+        pitlane_from_ac(
+            pits, wps, ground, pit_ai_pts=pit_ai_pts,
+            wall_probe=wall_probe, is_open=is_open,
+        )
         or build_pitlane(wps, ground)
     )
+    del wall_probe
     if pl:
         pit_boxes, pit_garages = pl["boxes"], pl["garages"]
     else:
@@ -2688,6 +2884,8 @@ def build(track_dir, out_path, layout, narrow_mode=DEFAULT_NARROW_MODE):
                        for p, y, _nm in (starts[i % len(starts)]
                                          for i in range(len(pit_boxes)))]
         print("garages: at AC's start spots (%d)" % len(starts))
+    elif pl and pl.get("from_bay"):
+        print("garages: in off-track pit bay (%d)" % len(pit_garages))
     elif pl and pl.get("from_ac"):
         print("garages: at AC's pit stalls (%d)" % len(pit_garages))
     elif pits:
