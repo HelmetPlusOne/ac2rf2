@@ -1015,8 +1015,18 @@ def even_mip_detail(rgb, alpha, stem, tex_dir, tmp, texconv):
     return stem + ".dds", show(before), show(after)
 
 
-def road_spec_map(mat, tex_dir, tmp, files, texconv, cap=2048):
-    """AC's specular mask for a surface without txMaps: txDiffuse's alpha."""
+def road_spec_map(mat, tex_dir, tmp, files, texconv, cap=2048,
+                  allow_uniform=False):
+    """AC's specular mask for a surface without txMaps: txDiffuse's alpha.
+
+    When ``txDiffuse`` has varying alpha (``std >= 0.01``), writes the full
+    alpha map. When alpha is uniform (``std < 0.01``) and non-zero
+    (``mean >= 0.02``), writes a compact 4x4 uniform specular map if the
+    material requests specular (``ksSpecular >= 0.15``) or ``allow_uniform``
+    is True — preventing uniform-alpha road strips (e.g. finish / pit-exit
+    lines on melbourne_1998) from falling back to black ``_flat_spec.dds``
+    next to glossy sibling road pieces.
+    """
     base_name = mat["textures"].get("txDiffuse")
     if not base_name:
         return None
@@ -1026,9 +1036,17 @@ def road_spec_map(mat, tex_dir, tmp, files, texconv, cap=2048):
         return None
     scale = min(1.0, float(cap) / max(size))
     img = to_rgba(path, tmp, max(4, int(size[0] * scale)), max(4, int(size[1] * scale)))
-    if img is None or img.shape[2] < 4 or float(img[:, :, 3].std()) < 0.01:
+    if img is None or img.shape[2] < 4:
         return None
-    a = img[:, :, 3:4]
+    alpha = img[:, :, 3]
+    if float(alpha.std()) < 0.01:
+        mean_a = float(alpha.mean())
+        ks_spec = float((mat.get("props") or {}).get("ksSpecular", 0.0) or 0.0)
+        if mean_a < 0.02 or (not allow_uniform and ks_spec < 0.15):
+            return None
+        a = np.full((4, 4, 1), mean_a, dtype=np.float32)
+    else:
+        a = img[:, :, 3:4]
     return write_dds(fit_tex_stem(mat["rf2_material"], "_spec"), np.repeat(a, 3, axis=2),
                      None, tex_dir, tmp, texconv)
 
@@ -1355,6 +1373,27 @@ def main():
         repeats[name] = repeat
         print("  %-22s -> %-24s %s" % (name[:22], final,
               ("uv x%.1f" % repeat) if repeat > 1.01 else ""))
+
+    # Keep specular consistent across sibling under_rubber road strips: if any
+    # road strip got a specular map from txDiffuse alpha, ensure uniform-alpha
+    # sibling road strips without txMaps also emit their uniform specular map
+    # instead of falling back to black _flat_spec.dds.
+    if any(
+        two_stage.get(nm, {}).get("spec")
+        for nm, mat in seen.items()
+        if mat.get("under_rubber")
+    ):
+        for name, m in sorted(seen.items()):
+            if (name in two_stage and m.get("under_rubber")
+                    and not m["textures"].get("txMaps")
+                    and not two_stage[name].get("spec")):
+                sm = road_spec_map(
+                    m, tex_dir, tmp, files, args.texconv, allow_uniform=True
+                )
+                if sm:
+                    two_stage[name]["spec"] = sm
+                    print("  %-22s uniform specular map from AC's diffuse alpha: %s"
+                          % (name[:22], sm))
 
     for m in data["meshes"]:
         if m["rf2_material"] in baked:

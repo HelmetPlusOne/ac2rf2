@@ -2272,6 +2272,91 @@ class Kn5Tests(unittest.TestCase):
             self.assertLessEqual(bz, 23.0)
         self.assertNotIn(pl["entry"], (0, 1))
 
+    def test_road_spec_map_preserves_uniform_nonzero_alpha_on_specular_roads(self):
+        import numpy as np
+        import bake_layers
+
+        with tempfile.TemporaryDirectory() as root:
+            tex_dir = os.path.join(root, "textures")
+            tmp_dir = os.path.join(root, "tmp")
+            os.makedirs(tex_dir)
+            os.makedirs(tmp_dir)
+            # Dummy 16x16 DDS header so dds_size() returns (16, 16)
+            for fn in ("road_uniform1.dds", "road_uniform0.dds", "road_varied.dds"):
+                hdr = bytearray(128)
+                hdr[0:4] = b"DDS "
+                struct.pack_into("<II", hdr, 12, 16, 16)
+                with open(os.path.join(tex_dir, fn), "wb") as f:
+                    f.write(hdr)
+
+            written = {}
+
+            def fake_write_dds(stem, rgb, alpha, out_dir, tmp, texconv, keep_coverage=None):
+                written[stem] = (rgb.shape, float(rgb.mean()))
+                return stem + ".dds"
+
+            def fake_to_rgba(path, tmp, w, h):
+                base = os.path.basename(path)
+                img = np.full((h, w, 4), 0.5, dtype=np.float32)
+                if base == "road_uniform1.dds":
+                    img[:, :, 3] = 1.0
+                elif base == "road_uniform0.dds":
+                    img[:, :, 3] = 0.0
+                else:
+                    img[:, :, 3] = 1.0
+                    img[0, :, 3] = 0.0
+                return img
+
+            files = {
+                "road_uniform1.dds": "road_uniform1.dds",
+                "road_uniform0.dds": "road_uniform0.dds",
+                "road_varied.dds": "road_varied.dds",
+            }
+            with mock.patch.object(bake_layers, "to_rgba", side_effect=fake_to_rgba), \
+                    mock.patch.object(bake_layers, "write_dds", side_effect=fake_write_dds):
+                # 1. Uniform alpha=1.0 with ksSpecular=1.0 (e.g. Melbourne ROADLARG/ROADPITEXIT) -> emits 4x4 white spec map
+                m_spec = {
+                    "rf2_material": "ROADLARG",
+                    "textures": {"txDiffuse": "road_uniform1.dds"},
+                    "props": {"ksSpecular": 1.0},
+                }
+                got = bake_layers.road_spec_map(m_spec, tex_dir, tmp_dir, files, "texconv.exe")
+                self.assertEqual(got, "ROADLARG_spec.dds")
+                self.assertEqual(written["ROADLARG_spec"][0], (4, 4, 3))
+                self.assertAlmostEqual(written["ROADLARG_spec"][1], 1.0, places=3)
+
+                # 2. Uniform alpha=1.0 with low ksSpecular=0.02 -> returns None unless allow_uniform=True
+                m_matte = {
+                    "rf2_material": "ROAD_MATTE",
+                    "textures": {"txDiffuse": "road_uniform1.dds"},
+                    "props": {"ksSpecular": 0.02},
+                }
+                self.assertIsNone(bake_layers.road_spec_map(m_matte, tex_dir, tmp_dir, files, "texconv.exe"))
+                got_sib = bake_layers.road_spec_map(
+                    m_matte, tex_dir, tmp_dir, files, "texconv.exe", allow_uniform=True,
+                )
+                self.assertEqual(got_sib, "ROAD_MATTE_spec.dds")
+
+                # 3. Uniform alpha=0.0 -> returns None even with ksSpecular=1.0 / allow_uniform=True
+                m_zero = {
+                    "rf2_material": "ROAD_ZERO",
+                    "textures": {"txDiffuse": "road_uniform0.dds"},
+                    "props": {"ksSpecular": 1.0},
+                }
+                self.assertIsNone(
+                    bake_layers.road_spec_map(m_zero, tex_dir, tmp_dir, files, "texconv.exe", allow_uniform=True)
+                )
+
+                # 4. Varying alpha -> writes full-size specular map as before
+                m_var = {
+                    "rf2_material": "ROAD271",
+                    "textures": {"txDiffuse": "road_varied.dds"},
+                    "props": {"ksSpecular": 1.0},
+                }
+                got_var = bake_layers.road_spec_map(m_var, tex_dir, tmp_dir, files, "texconv.exe")
+                self.assertEqual(got_var, "ROAD271_spec.dds")
+                self.assertEqual(written["ROAD271_spec"][0], (16, 16, 3))
+
 
 if __name__ == "__main__":
     unittest.main()
