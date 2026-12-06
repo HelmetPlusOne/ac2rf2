@@ -26,6 +26,22 @@ DEFAULT_ROAD_SMOOTHNESS = 0.0
 DEFAULT_MESH_COARSENING = 0.0
 DEFAULT_AIW_NARROW_MODE = "auto"
 VALID_AIW_NARROW_MODES = ("auto", "on", "off")
+DEFAULT_SURFACE_ALBEDO = 115.0
+DEFAULT_CUTOUT_ALBEDO = 115.0
+DEFAULT_GROUND_ALBEDO = 115.0
+
+
+def validate_albedo(value, name="albedo"):
+    """Validate sRGB albedo cap in [1.0, 255.0] and return float."""
+    if isinstance(value, bool):
+        raise ValueError("%s must be between 1 and 255, got %r" % (name, value))
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("%s must be a number, got %r" % (name, value)) from exc
+    if not math.isfinite(num) or not (1.0 <= num <= 255.0):
+        raise ValueError("%s must be between 1 and 255, got %r" % (name, value))
+    return num
 
 
 def validate_aiw_narrow_mode(mode):
@@ -484,6 +500,12 @@ def load_config(base_dir=None):
         "mesh_coarsening_source": "default",
         "aiw_narrow_mode": DEFAULT_AIW_NARROW_MODE,
         "aiw_narrow_mode_source": "default",
+        "surface_albedo": DEFAULT_SURFACE_ALBEDO,
+        "surface_albedo_source": "default",
+        "cutout_albedo": DEFAULT_CUTOUT_ALBEDO,
+        "cutout_albedo_source": "default",
+        "ground_albedo": DEFAULT_GROUND_ALBEDO,
+        "ground_albedo_source": "default",
         "rf2_dir": None,
         "rf2_dir_source": "default",
     }
@@ -561,6 +583,15 @@ def load_config(base_dir=None):
         raw = parser.get("track", "aiw_narrow_mode").strip()
         result["aiw_narrow_mode"] = validate_aiw_narrow_mode(raw)
         result["aiw_narrow_mode_source"] = "ini"
+    for key in ("surface_albedo", "cutout_albedo", "ground_albedo"):
+        if parser.has_option("track", key):
+            raw = parser.get("track", key).strip()
+            try:
+                val = validate_albedo(raw, key)
+            except ValueError as exc:
+                raise ValueError("[track] %s" % exc) from exc
+            result[key] = val
+            result[key + "_source"] = "ini"
     if parser.has_section("paths"):
         for opt in ("rf2", "rf2_dir", "rfactor2"):
             if parser.has_option("paths", opt):

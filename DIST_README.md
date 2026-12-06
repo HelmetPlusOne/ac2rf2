@@ -10,6 +10,7 @@ Converted tracks are automatically packaged into MAS archives and an `.rfcmp` co
 
 ### TBD
 
+- **Configurable texture albedo caps (`surface_albedo`, `cutout_albedo`, `ground_albedo`)**: Added `[track]` `surface_albedo`, `cutout_albedo`, and `ground_albedo` (`1`–`255`, default `115`) in `ac2rf2.ini` and CLI, passing values unmodified to baking and material capping while keeping default output unchanged.
 - **Tolerant INI & camera float parsing + unmatched road floor fallback**: Strips stray non-key divider lines (e.g. `-----` in `Cameras.ini`), parses C-style leading float prefixes and skips malformed camera entries in `make_cam.py` (e.g. `-10.5DZ104` on `primo_karting`), and falls back to unmatched physical non-wall meshes (e.g. `1FLOOR0`) as paved road in `make_aiw.py` when no mesh matches a paved `surfaces.ini` key (e.g. `lutech_karting`).
 - **WebP & TIFF embedded texture support**: Maps embedded `.webp` and `.tif`/`.tiff` AC textures to `.dds` and detects their headers in `fix_textures.py` so `texconv.exe` converts them to mipmapped `.dds` instead of leaving raw `.webp` files unpacked (e.g. `dor.webp` on `Racehall Copenhagen`).
 - **Wall-clamped indoor road AIW centering**: Clamps `probe_road_edge` to `wall_probe` during narrowness detection and centerline projection, and guards centerline shifts and Taubin smoothing against crossing barrier walls — fixing collapsed laps, bogus wide `LaneSpacing`, and AI crashing into barriers on indoor kart tracks whose floor spans underneath tire walls (e.g. `TeamsportKartingLiverpool`).
@@ -106,10 +107,16 @@ road_smoothness = 0.0
 
 # Deterministic Blender mesh coarsening in [0.0, 1.0] (0.0 disables).
 mesh_coarsening = 0.0
+
+# Maximum texture/material albedo caps in [1, 255] (default 115; 255 disables).
+surface_albedo = 115
+cutout_albedo = 115
+ground_albedo = 115
 ```
 
 CLI options `--texture-scale`, `--texture-scale-min-size`, `--road-smoothness`,
-`--mesh-coarsening`, and `--rf2` override these settings on individual runs.
+`--mesh-coarsening`, `--surface-albedo`, `--cutout-albedo`, `--ground-albedo`,
+and `--rf2` override these settings on individual runs.
 
 ## rFactor 2 Detection and Required Tools
 

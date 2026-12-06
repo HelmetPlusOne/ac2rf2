@@ -279,6 +279,12 @@ def main():
                     help="deterministic Blender mesh coarsening in [0.0, 1.0] (0.0 disables, 1.0 strongest safe coarsening; overrides ac2rf2.ini [track] mesh_coarsening)")
     ap.add_argument("--aiw-narrow-mode", choices=("auto", "on", "off"), default=None,
                     help="narrow/tight-track AIW mode: auto (default), on, or off (overrides ac2rf2.ini [track] aiw_narrow_mode)")
+    ap.add_argument("--surface-albedo", type=float, default=None,
+                    help="max sRGB albedo [1..255] for upright opaque surfaces (default 115; overrides ac2rf2.ini [track] surface_albedo)")
+    ap.add_argument("--cutout-albedo", type=float, default=None,
+                    help="max sRGB albedo [1..255] for alpha-tested cutouts (default 115; overrides ac2rf2.ini [track] cutout_albedo)")
+    ap.add_argument("--ground-albedo", type=float, default=None,
+                    help="max sRGB albedo [1..255] for flat track surfaces/lines (default 115; overrides ac2rf2.ini [track] ground_albedo)")
     args = ap.parse_args()
     global TOTAL_STEPS
     TOTAL_STEPS = 8 if args.package else 7
@@ -314,6 +320,17 @@ def main():
         args.aiw_narrow_mode = config["aiw_narrow_mode"]
     else:
         args.aiw_narrow_mode = steam_paths.validate_aiw_narrow_mode(args.aiw_narrow_mode)
+    for attr, flag in (("surface_albedo", "--surface-albedo"),
+                       ("cutout_albedo", "--cutout-albedo"),
+                       ("ground_albedo", "--ground-albedo")):
+        val = getattr(args, attr)
+        if val is None:
+            setattr(args, attr, config[attr])
+        else:
+            try:
+                setattr(args, attr, steam_paths.validate_albedo(val, attr))
+            except ValueError as exc:
+                raise SystemExit("%s: %s" % (flag, exc))
     # Every step is a process of its own that finds the games through
     # steam_paths, which reads these, so they are set before anything imports it.
     if args.rf2:
@@ -352,7 +369,10 @@ def main():
                              texture_scale_min_size=args.texture_scale_min_size,
                              road_smoothness=args.road_smoothness,
                              mesh_coarsening=args.mesh_coarsening,
-                             aiw_narrow_mode=args.aiw_narrow_mode):
+                             aiw_narrow_mode=args.aiw_narrow_mode,
+                             surface_albedo=args.surface_albedo,
+                             cutout_albedo=args.cutout_albedo,
+                             ground_albedo=args.ground_albedo):
         raise SystemExit(1)
     print("\nconverting %s" % track)
 
@@ -379,6 +399,9 @@ def main():
     step(3, "composing multilayer materials")
     run(stage_cmd("bake_layers.py", out, "--size", str(args.bake_size),
                   "--grain", args.grain, "--detail-metres", args.detail_metres,
+                  "--surface-albedo", repr(args.surface_albedo),
+                  "--cutout-albedo", repr(args.cutout_albedo),
+                  "--ground-albedo", repr(args.ground_albedo),
                   "--jobs", str(args.jobs)))
 
     step(4, "waypoints, grid and pit lane")
@@ -403,7 +426,9 @@ def main():
             [args.blender, "--background", "--factory-startup", "--python",
              steam_paths.BLENDER_STAGE, "--", os.path.join(out, "material_map.json")],
             ["--diffuse", args.diffuse, "--ambient", args.ambient, "--gain", args.gain,
-             "--coarsening", repr(args.mesh_coarsening)],
+             "--coarsening", repr(args.mesh_coarsening),
+             "--surface-albedo", repr(args.surface_albedo),
+             "--cutout-albedo", repr(args.cutout_albedo)],
             gmt_dir, args.jobs)
 
     # Blender can fail without a non-zero exit code, so check the result rather

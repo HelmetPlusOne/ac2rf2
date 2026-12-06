@@ -2511,6 +2511,81 @@ class Kn5Tests(unittest.TestCase):
         self.assertEqual(len(road), 1)
         self.assertEqual(len(unmatched), 1)
 
+    def test_albedo_cap_options_config_bake_and_material_stage(self):
+        import bake_layers
+        import steam_paths
+
+        with tempfile.TemporaryDirectory() as root:
+            cfg = steam_paths.load_config(root)
+            self.assertEqual(cfg["surface_albedo"], 115.0)
+            self.assertEqual(cfg["cutout_albedo"], 115.0)
+            self.assertEqual(cfg["ground_albedo"], 115.0)
+            self.assertEqual(cfg["surface_albedo_source"], "default")
+            self.assertEqual(cfg["cutout_albedo_source"], "default")
+            self.assertEqual(cfg["ground_albedo_source"], "default")
+
+            ini = os.path.join(root, "ac2rf2.ini")
+            with open(ini, "w", encoding="utf-8") as f:
+                f.write("[track]\nsurface_albedo=185\ncutout_albedo=170\nground_albedo=145\n")
+            cfg = steam_paths.load_config(root)
+            self.assertEqual(cfg["surface_albedo"], 185.0)
+            self.assertEqual(cfg["cutout_albedo"], 170.0)
+            self.assertEqual(cfg["ground_albedo"], 145.0)
+            self.assertEqual(cfg["surface_albedo_source"], "ini")
+
+            for bad in ("0", "-10", "256", "nan", "abc"):
+                with open(ini, "w", encoding="utf-8") as f:
+                    f.write("[track]\nsurface_albedo=%s\n" % bad)
+                with self.assertRaises(ValueError):
+                    steam_paths.load_config(root)
+
+        drawn = {
+            "wall_white": {"shader": "ksPerPixel", "ac_material": "wall", "flatness": 0.0, "track_surface": False},
+            "fence_at": {"shader": "ksPerPixelAT", "ac_material": "fence", "flatness": 0.0, "track_surface": False},
+            "road_line": {"shader": "ksPerPixel", "ac_material": "whiteline", "flatness": 1.0, "track_surface": True, "alpha_test": True},
+        }
+        lums = {"wall_white": 180.0, "fence_at": 160.0, "road_line": 200.0}
+        p90 = {"wall_white": 200.0, "fence_at": 180.0, "road_line": 210.0}
+        cutouts = {"fence_at"}
+
+        dim_def = bake_layers.albedo_caps(drawn, lums, p90, cutouts)
+        self.assertEqual(set(dim_def), {"wall_white", "fence_at", "road_line"})
+
+        dim_custom = bake_layers.albedo_caps(
+            drawn, lums, p90, cutouts,
+            surface_albedo=205.0, cutout_albedo=170.0, ground_albedo=145.0,
+        )
+        self.assertEqual(set(dim_custom), {"road_line"})
+        self.assertAlmostEqual(dim_custom["road_line"], 0.70, places=5)
+
+        dim_off = bake_layers.albedo_caps(
+            drawn, lums, p90, cutouts,
+            surface_albedo=255.0, cutout_albedo=255.0, ground_albedo=255.0,
+        )
+        self.assertEqual(dim_off, {})
+
+        class _StubMat:
+            def __init__(self, *a, **kw):
+                pass
+            def __matmul__(self, _other):
+                return self
+            @staticmethod
+            def Diagonal(*a, **kw):
+                return _StubMat()
+
+        stub_math = types.SimpleNamespace(Matrix=_StubMat, Vector=_StubMat)
+        with mock.patch.dict(sys.modules, {"bpy": types.SimpleNamespace(),
+                                           "addon_utils": types.SimpleNamespace(),
+                                           "mathutils": stub_math}):
+            import importlib
+            bs = importlib.import_module("blender_stage")
+            self.assertEqual(bs.effective_material_albedo_cap(None, 70.0), 70.0)
+            self.assertEqual(bs.effective_material_albedo_cap(115.0, 70.0), 70.0)
+            self.assertEqual(bs.effective_material_albedo_cap(115.0, 65.0), 65.0)
+            self.assertEqual(bs.effective_material_albedo_cap(185.0, 70.0), 185.0)
+            self.assertEqual(bs.effective_material_albedo_cap(170.0, 65.0), 170.0)
+            self.assertEqual(bs.effective_material_albedo_cap(255.0, 70.0), 255.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -522,7 +522,10 @@ CUTOUT_ALBEDO = 115.0   # cut-outs: fences, tents, flags
 GROUND_ALBEDO = 115.0   # plain flat ground: its average
 
 
-def albedo_caps(drawn, lums, p90, cutouts):
+def albedo_caps(drawn, lums, p90, cutouts,
+                surface_albedo=SURFACE_ALBEDO,
+                cutout_albedo=CUTOUT_ALBEDO,
+                ground_albedo=GROUND_ALBEDO):
     """How much to darken each over-bright material's texture, 0.15-1.
 
     Left alone: anything a two stage or bake composes (signed off, and the
@@ -545,11 +548,11 @@ def albedo_caps(drawn, lums, p90, cutouts):
         flat = (float(m.get("flatness", 0.0)) > 0.5
                 and bool(m.get("track_surface")))
         if flat:
-            cap = GROUND_ALBEDO / lum
+            cap = ground_albedo / lum
         elif name in cutouts:
-            cap = CUTOUT_ALBEDO / lum
+            cap = cutout_albedo / lum
         else:
-            cap = SURFACE_ALBEDO / max(p90.get(name) or lum, lum)
+            cap = surface_albedo / max(p90.get(name) or lum, lum)
         cap = max(0.15, min(1.0, cap))
         if cap < 0.95:
             out[name] = round(cap * 20) / 20.0
@@ -1232,6 +1235,12 @@ def main():
     ap.add_argument("--texconv", default=TEXCONV)
     ap.add_argument("--jobs", type=int, default=default_jobs(),
                     help="texture copies made at the same time (1: one by one)")
+    ap.add_argument("--surface-albedo", type=float, default=SURFACE_ALBEDO,
+                    help="max sRGB albedo [1..255] for upright opaque surfaces (default 115)")
+    ap.add_argument("--cutout-albedo", type=float, default=CUTOUT_ALBEDO,
+                    help="max sRGB albedo [1..255] for alpha-tested cutouts (default 115)")
+    ap.add_argument("--ground-albedo", type=float, default=GROUND_ALBEDO,
+                    help="max sRGB albedo [1..255] for flat track surfaces/lines (default 115)")
     args = ap.parse_args()
 
     out_dir = os.path.abspath(args.out_dir)
@@ -1783,7 +1792,12 @@ def main():
     for m in data["meshes"]:
         if m.get("render", True):
             drawn.setdefault(m["rf2_material"], m)
-    dim = albedo_caps(drawn, lums, p90, set(hard))
+    dim = albedo_caps(
+        drawn, lums, p90, set(hard),
+        surface_albedo=args.surface_albedo,
+        cutout_albedo=args.cutout_albedo,
+        ground_albedo=args.ground_albedo,
+    )
     data["dim_scale"] = dim
 
     def card_scale(k):

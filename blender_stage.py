@@ -114,6 +114,17 @@ SURFACE_ALBEDO = 70.0
 # Cut-out foliage aims a little lower, at their own grass: Grass_Natural is
 # 64.8 and their tree foliage 55.
 CUTOUT_ALBEDO = 65.0
+DEFAULT_BAKE_ALBEDO = 115.0
+
+
+def effective_material_albedo_cap(opt_value, default_mat_cap, default_bake=DEFAULT_BAKE_ALBEDO):
+    """Return material fallback cap: keep legacy cap at default 115, else use opt_value unmodified."""
+    if opt_value is None:
+        return default_mat_cap
+    val = float(opt_value)
+    if abs(val - default_bake) < 1e-6:
+        return default_mat_cap
+    return val
 # The road's lift in bake_layers, so the vegetation keeps its ratio to it.
 ROAD_LIFT = 157.3 / 143.0
 # The calibration point, as in bake_layers: Laguna's road as AC with CSP
@@ -600,6 +611,14 @@ def main():
         mesh_coarsen.validate_coarsening(args[args.index("--coarsening") + 1])
         if "--coarsening" in args else 0.0
     )
+    surface_albedo_cap = effective_material_albedo_cap(
+        float(args[args.index("--surface-albedo") + 1]) if "--surface-albedo" in args else None,
+        SURFACE_ALBEDO,
+    )
+    cutout_albedo_cap = effective_material_albedo_cap(
+        float(args[args.index("--cutout-albedo") + 1]) if "--cutout-albedo" in args else None,
+        CUTOUT_ALBEDO,
+    )
     os.makedirs(out_dir, exist_ok=True)
 
     addon_utils.enable(ADDON, default_set=True, persistent=True)
@@ -896,13 +915,13 @@ def main():
             # mapping rolls a white wall off where rF2 clips it. Only darker,
             # where AC's own coefficients say so.
             if name in cutout and not row.get("backdrop"):
-                cap = max(0.2, min(1.0, CUTOUT_ALBEDO / lum))
+                cap = max(0.2, min(1.0, cutout_albedo_cap / lum))
             else:
                 # Upright and opaque: aim the brightest tenth of what is drawn,
                 # not the average. Bringing the average to 70 left the pit
                 # garages' white walls at 104 and the white trucks at 163.
                 bright = albedo_p90.get(name) or lum
-                cap = max(0.15, min(1.0, SURFACE_ALBEDO / max(bright, lum)))
+                cap = max(0.15, min(1.0, surface_albedo_cap / max(bright, lum)))
             if row.get("backdrop"):
                 # The painted horizon has no lighting of its own to match:
                 # left where it was signed off.
