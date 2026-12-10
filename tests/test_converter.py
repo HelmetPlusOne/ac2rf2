@@ -2741,6 +2741,157 @@ class Kn5Tests(unittest.TestCase):
         # Upper-deck pit lane at y=+6.0, x=-25.0 must NOT widen xfinish to -37m
         self.assertGreaterEqual(min(xs), -20.1)
 
+    def test_make_aiw_ac_fast_lane_borders_hairpin_and_pole_zigzag_fixes(self):
+        import math
+        import make_aiw
+
+        # 1. validate_ac_borders: accepts clean borders, sanitizes raycast blowouts, rejects zeros
+        n = 120
+        sL = [5.5] * n
+        sR = [5.5] * n
+        sL[40] = 500.0
+        cl, cr = make_aiw.validate_ac_borders(sL, sR, closed=True)
+        self.assertIsNotNone(cl)
+        self.assertLess(max(cl), 10.0)
+        self.assertAlmostEqual(cl[40], 5.5, delta=0.5)
+        bad_l, bad_r = make_aiw.validate_ac_borders([0.0] * n, [5.0] * n, closed=True)
+        self.assertIsNone(bad_l)
+        self.assertIsNone(bad_r)
+
+        # 2. Wide oval circuit with +18m pit apron and authored AC racing line
+        class _OvalApronProbe:
+            def nearest(self, x, y, z, max_dy=2.5):
+                if -60.0 <= x <= 60.0 and 44.0 <= z <= 74.0:
+                    return 0.0
+                if -60.0 <= x <= 60.0 and -56.0 <= z <= -44.0:
+                    return 0.0
+                if x > 60.0 and abs(math.hypot(x - 60.0, z) - 50.0) <= 6.0:
+                    return 0.0
+                if x < -60.0 and abs(math.hypot(x + 60.0, z) - 50.0) <= 6.0:
+                    return 0.0
+                return None
+
+            def below(self, x, y, z, reach=1.5):
+                cx = max(-60.0, min(60.0, x))
+                return 0.0 if abs(math.hypot(x - cx, z) - 50.0) <= 15.0 else None
+
+        fast_pts, f_sL, f_sR = [], [], []
+        for k in range(80):
+            x = -60.0 + 120.0 * k / 80.0
+            lat = -3.5
+            fast_pts.append((x, 0.0, 50.0 - lat))
+            f_sL.append(6.0 + lat)
+            f_sR.append(6.0 - lat)
+        for k in range(80):
+            ang = 0.5 * math.pi - math.pi * k / 80.0
+            cx, cz = 60.0 + 50.0 * math.cos(ang), 50.0 * math.sin(ang)
+            lat = -3.5 + 7.5 * math.sin(math.pi * k / 80.0)
+            fast_pts.append((cx - math.cos(ang) * lat, 0.0, cz - math.sin(ang) * lat))
+            f_sL.append(6.0 + lat)
+            f_sR.append(6.0 - lat)
+        for k in range(80):
+            x = 60.0 - 120.0 * k / 80.0
+            lat = -3.5
+            fast_pts.append((x, 0.0, -50.0 + lat))
+            f_sL.append(6.0 + lat)
+            f_sR.append(6.0 - lat)
+        for k in range(80):
+            ang = -0.5 * math.pi - math.pi * k / 80.0
+            cx, cz = -60.0 + 50.0 * math.cos(ang), 50.0 * math.sin(ang)
+            lat = -3.5 + 7.5 * math.sin(math.pi * k / 80.0)
+            fast_pts.append((cx - math.cos(ang) * lat, 0.0, cz - math.sin(ang) * lat))
+            f_sL.append(6.0 + lat)
+            f_sR.append(6.0 - lat)
+
+        probe = _OvalApronProbe()
+        ac_data = {"pts": fast_pts, "side_l": f_sL, "side_r": f_sR, "speed": None}
+        wps, meta, _tot, is_open = make_aiw.build_track_waypoints(
+            fast_pts, probe, probe, None, spacing=4.5, narrow=False, ac_fast_data=ac_data,
+        )
+        self.assertFalse(is_open)
+        top_zs = [w[2] for w in wps if -40.0 <= w[0] <= 40.0 and w[2] > 0.0]
+        self.assertTrue(len(top_zs) >= 10)
+        self.assertLess(max(abs(z - 50.0) for z in top_zs), 0.5)
+        drys = [m["dry_lat"] for m in meta]
+        self.assertGreater(max(drys), 3.5)
+        self.assertLess(min(drys), -3.0)
+        drv_pts = [
+            (wps[i][0] + meta[i]["perp"][0] * meta[i]["dry_lat"],
+             wps[i][1],
+             wps[i][2] + meta[i]["perp"][2] * meta[i]["dry_lat"])
+            for i in range(len(wps))
+        ]
+        lt = make_aiw.estimate_lap_time(drv_pts, closed=True, narrow=False)
+        self.assertGreater(lt, 10.0)
+        self.assertLess(lt, 22.0)
+
+        # 3. Narrow mode tight zero-runoff hairpin slows down further than open-runoff hairpin
+        hp_pts = [(float(k * 2.5), 0.0, 8.0) for k in range(12)]
+        for k in range(1, 13):
+            ang = 0.5 * math.pi - math.pi * k / 12.0
+            hp_pts.append((30.0 + 8.0 * math.cos(ang), 0.0, 8.0 * math.sin(ang)))
+        for k in range(1, 13):
+            hp_pts.append((30.0 - float(k * 2.5), 0.0, -8.0))
+        n_hp = len(hp_pts)
+        sp_open = make_aiw.compute_narrow_test_speeds(hp_pts, closed=False)
+        sp_walled = make_aiw.compute_narrow_test_speeds(
+            hp_pts, closed=False,
+            coll_l=[3.2] * n_hp, coll_r=[3.2] * n_hp,
+            road_l=[3.1] * n_hp, road_r=[3.1] * n_hp, dry_lat=[0.0] * n_hp,
+        )
+        self.assertLess(min(sp_walled), min(sp_open) * 0.90)
+
+        # 4. Isolated roadside poles must NOT create zigzags even in narrow=True
+        class _StraightWideRoad:
+            def __init__(self, half_w=7.5):
+                self.hw = half_w
+            def below(self, x, y, z, reach=3.0):
+                return 0.0 if (-20.0 <= x <= 220.0 and abs(z) <= self.hw) else None
+            def nearest(self, x, y, z, max_dy=2.0):
+                return self.below(x, y, z)
+
+        class _SpikyPoleWalls:
+            def raycast(self, ox, oy, oz, dx, dz, max_dist=20.0, **kw):
+                if dz > 0.5 and any(abs(ox - px) < 1.5 for px in (40.0, 70.0, 100.0)):
+                    return max(0.5, 4.0 - oz)
+                return max_dist
+
+        guide = [(float(x), 0.0, 0.0) for x in range(0, 180, 3)]
+        wps_p, meta_p, _tlen_p, _open_p = make_aiw.build_track_waypoints(
+            guide, _StraightWideRoad(7.5), _StraightWideRoad(7.5), _SpikyPoleWalls(),
+            spacing=2.5, narrow=True,
+        )
+        drivable_n = sum(1 for m in meta_p if not m.get("is_return"))
+        max_ang = 0.0
+        for i in range(5, drivable_n - 5):
+            p0, p1, p2 = wps_p[i - 1], wps_p[i], wps_p[i + 1]
+            v1x, v1z = p1[0] - p0[0], p1[2] - p0[2]
+            v2x, v2z = p2[0] - p1[0], p2[2] - p1[2]
+            l1, l2 = math.hypot(v1x, v1z), math.hypot(v2x, v2z)
+            if l1 > 0.2 and l2 > 0.2:
+                ang = math.degrees(math.acos(max(-1.0, min(1.0, (v1x * v2x + v1z * v2z) / (l1 * l2)))))
+                max_ang = max(max_ang, ang)
+        self.assertLess(max_ang, 4.0, "Isolated roadside poles induced %.1f deg zigzag" % max_ang)
+
+        # 5. Wide 15 m road with one tight hairpin must NOT auto-activate narrow mode
+        wide_with_hairpin = [(float(k * 4.5), 0.0, 0.0) for k in range(30)]
+        cx, cz = 30 * 4.5, 7.0
+        for k in range(1, 7):
+            a = -0.5 * math.pi + math.pi * k / 6.0
+            wide_with_hairpin.append((cx + 7.0 * math.cos(a), 0.0, cz + 7.0 * math.sin(a)))
+        for k in range(1, 30):
+            wide_with_hairpin.append((cx - float(k * 4.5), 0.0, 14.0))
+
+        class _AlwaysWideRoad:
+            def below(self, x, y, z, reach=3.0):
+                return 0.0
+            def nearest(self, x, y, z, max_dy=2.0):
+                return 0.0
+
+        info = make_aiw.analyze_track_narrowness(wide_with_hairpin, _AlwaysWideRoad())
+        self.assertFalse(info["is_narrow"])
+        self.assertGreater(info["med_width"], 12.0)
+
 
 if __name__ == "__main__":
     unittest.main()
