@@ -520,7 +520,19 @@ def is_grass_card(row):
 SURFACE_ALBEDO = 115.0  # upright: aimed with the brightest tenth drawn
 CUTOUT_ALBEDO = 115.0   # cut-outs: fences, tents, flags
 GROUND_ALBEDO = 115.0   # plain flat ground: its average
+ROAD_BRIGHTNESS = 1.0   # tarmac road texture RGB multiplier (1.0 = unmodified)
+PRESERVE_ROAD_BRIGHTNESS = True  # bake excess AC road ksDiffuse/ksAmbient (>1.0) into _base.dds
+ROAD_ALBEDO = 0.0       # minimum target sRGB albedo for tarmac roads (0 = off)
+ROAD_ALBEDO_MAX_GAIN = 8.0  # safety cap when lifting very dark roads to floor
+TREE_BRIGHTNESS = 1.0   # tree/bush foliage texture RGB multiplier (1.0 = unmodified)
+TREE_ALBEDO = 0.0       # max sRGB albedo cap for tree/bush foliage (0 = off)
 GRASS_BRIGHTNESS = 1.0  # grass card texture RGB multiplier (1.0 = default GRASS_CARD_TEXTURE)
+
+_TREE_FOLIAGE_TOKENS = (
+    "tree", "bush", "shrub", "foliage", "leaf", "leaves", "branch",
+    "pine", "oak", "birch", "forest", "hedge", "alber", "cespugl",
+    "fogl", "canopy", "spruce", "cypress", "palm",
+)
 
 _NON_TARMAC_PREFIXES = ("rmbl_", "gras_", "grvl_", "sand_", "dirt_", "cwal_", "wall_")
 _NON_TARMAC_TOKENS = (
@@ -559,6 +571,85 @@ def is_road_tarmac(row):
         if any(tok in ac for tok in _TARMAC_TOKENS):
             return True
     return False
+
+
+def road_ac_lift(row, preserve_road_brightness=PRESERVE_ROAD_BRIGHTNESS):
+    """Texture lift for a two-stage tarmac road material.
+
+    For ``under_rubber`` roads, always applies at least ``ROAD_LIFT``; when
+    ``preserve_road_brightness`` is True and AC's ``ksDiffuse``/``ksAmbient``
+    exceed the ``ANCHOR_KD``/``ANCHOR_KA`` reference, returns the higher
+    ``combo * ROAD_LIFT`` so brightness above the 1.0 GMT material ceiling is
+    baked into ``_base.dds`` instead of clamped away.
+
+    For other flat two-stage tarmac roads (``is_road_tarmac(row)``), returns
+    ``combo * ROAD_LIFT`` when ``preserve_road_brightness`` is True and
+    ``lift > 1.0``, otherwise ``1.0``.
+    """
+    under = bool(row.get("under_rubber"))
+    base_lift = ROAD_LIFT if under else 1.0
+    if not preserve_road_brightness:
+        return base_lift
+    if not under and not is_road_tarmac(row):
+        return 1.0
+    pr = row.get("props") or {}
+    kd = float(pr.get("csp_ksDiffuse", pr.get("ksDiffuse", 0.0)) or 0.0)
+    ka = float(pr.get("csp_ksAmbient", pr.get("ksAmbient", kd)) or 0.0)
+    if kd <= 0.0 and ka <= 0.0:
+        return base_lift
+    combo = ((SCENE_AMBIENT * ka / ANCHOR_KA + SCENE_SUN_FLAT * kd / ANCHOR_KD)
+             / (SCENE_AMBIENT + SCENE_SUN_FLAT))
+    lift = combo * ROAD_LIFT
+    return lift if lift > base_lift else base_lift
+
+
+def road_tarmac_scale(eff_lum, road_brightness=ROAD_BRIGHTNESS,
+                      road_albedo=ROAD_ALBEDO):
+    """Compute final RGB scale for a tarmac road texture.
+
+    Applies ``road_albedo`` floor first (when > 0 and ``eff_lum`` is below
+    the target), then multiplies by ``road_brightness``. Returns 1.0 when both
+    are at default (no change).
+    """
+    floor_scale = 1.0
+    if (road_albedo > 0.0 and eff_lum is not None
+            and eff_lum > 1.0 and eff_lum < road_albedo):
+        floor_scale = min(ROAD_ALBEDO_MAX_GAIN, float(road_albedo) / float(eff_lum))
+    total = floor_scale * float(road_brightness)
+    return 1.0 if abs(total - 1.0) < 1e-4 else total
+
+
+def is_tree_foliage(row):
+    """Return True when ``row`` is a tree or bush foliage material."""
+    if not row or not row.get("render", True):
+        return False
+    if row.get("decal") or row.get("backdrop") or is_grass_card(row):
+        return False
+    ac = (row.get("ac_material") or "").lower()
+    tx = ((row.get("textures") or {}).get("txDiffuse") or "").lower()
+    if "shadow" in ac or "shadow" in tx or "grass" in tx:
+        return False
+    sh = row.get("shader") or ""
+    if sh == "ksTree":
+        return True
+    if row.get("alpha_test") or sh in ("ksPerPixelAT", "ksGrass"):
+        if any(tok in ac or tok in tx for tok in _TREE_FOLIAGE_TOKENS):
+            return True
+    return False
+
+
+def tree_foliage_scale(lum, tree_brightness=TREE_BRIGHTNESS,
+                       tree_albedo=TREE_ALBEDO):
+    """Compute final RGB scale for a tree/bush foliage texture.
+
+    Applies ``tree_albedo`` cap first (when > 0 and ``lum`` exceeds the cap),
+    then multiplies by ``tree_brightness``. Returns 1.0 at defaults.
+    """
+    cap_scale = 1.0
+    if tree_albedo > 0.0 and lum is not None and lum > tree_albedo:
+        cap_scale = max(0.15, float(tree_albedo) / float(lum))
+    total = cap_scale * float(tree_brightness)
+    return 1.0 if abs(total - 1.0) < 1e-4 else total
 
 
 def grass_card_scale(grass_brightness=GRASS_BRIGHTNESS):
@@ -1314,6 +1405,18 @@ def main():
                     help="max sRGB albedo [1..255] for flat track surfaces/lines (default 115)")
     ap.add_argument("--grass-brightness", type=float, default=GRASS_BRIGHTNESS,
                     help="grass card texture RGB multiplier [0.1..3.0] (default 1.0)")
+    ap.add_argument("--road-brightness", type=float, default=ROAD_BRIGHTNESS,
+                    help="tarmac road texture RGB multiplier [0.1..10.0] (default 1.0)")
+    ap.add_argument("--preserve-road-brightness",
+                    action=argparse.BooleanOptionalAction,
+                    default=PRESERVE_ROAD_BRIGHTNESS,
+                    help="bake excess AC road ksDiffuse/ksAmbient lift (> 1.0) into two-stage road _base.dds (default enabled)")
+    ap.add_argument("--road-albedo", type=float, default=ROAD_ALBEDO,
+                    help="minimum target sRGB albedo [0..255] for tarmac roads (default 0 disabled)")
+    ap.add_argument("--tree-brightness", type=float, default=TREE_BRIGHTNESS,
+                    help="tree/bush foliage texture RGB multiplier [0.1..3.0] (default 1.0)")
+    ap.add_argument("--tree-albedo", type=float, default=TREE_ALBEDO,
+                    help="max sRGB albedo [0..255] for tree/bush foliage (default 0 disabled)")
     args = ap.parse_args()
 
     out_dir = os.path.abspath(args.out_dir)
@@ -1678,11 +1781,19 @@ def main():
     # the road brightened -- which ROAD_LIFT below does on its own.
     data["rubber_tex"] = {}
 
-    # The road under it, lifted back to where it sat on screen before.
+    # The road under it, lifted back to where it sat on screen before (and,
+    # when preserve_road_brightness is enabled, also preserving any AC road
+    # ksDiffuse/ksAmbient lift above the 1.0 GMT material ceiling).
     for m in data["meshes"]:
         nm = m["rf2_material"]
         ts = two_stage.get(nm)
-        if not ts or not m.get("under_rubber") or ts.get("_lifted"):
+        if not ts or ts.get("_lifted"):
+            continue
+        is_under = bool(m.get("under_rubber"))
+        if not is_under and not (args.preserve_road_brightness and is_road_tarmac(m)):
+            continue
+        lift = road_ac_lift(m, preserve_road_brightness=args.preserve_road_brightness)
+        if lift <= 1.0:
             continue
         path = os.path.join(tex_dir, ts["base"])
         sz = dds_size(path)
@@ -1691,14 +1802,15 @@ def main():
             continue
         alpha = img[:, :, 3] if float(img[:, :, 3].std()) > 0.01 else None
         out = write_dds(os.path.splitext(ts["base"])[0],
-                        np.clip(img[:, :, :3] * ROAD_LIFT, 0.0, 1.0), alpha,
+                        np.clip(img[:, :, :3] * lift, 0.0, 1.0), alpha,
                         tex_dir, tmp, args.texconv)
         if out:
             ts["_lifted"] = True
             # Recorded so the exporter knows this much of the brightness is
             # already in the texture and does not apply it again.
-            ts["lift"] = ROAD_LIFT
-            print("  %-22s road under the rubber lifted x%.3f" % (nm[:22], ROAD_LIFT))
+            ts["lift"] = round(float(lift), 4)
+            label = "road under the rubber" if is_under else "tarmac road"
+            print("  %-22s %s lifted x%.3f" % (nm[:22], label, lift))
     for ts in two_stage.values():
         ts.pop("_lifted", None)
 
@@ -1873,8 +1985,20 @@ def main():
     )
     data["dim_scale"] = dim
 
+    tree_active = (abs(args.tree_brightness - 1.0) >= 1e-4
+                   or args.tree_albedo > 0.0)
+
     def card_scale(k):
-        return grass_card_scale(args.grass_brightness) if is_grass_card(drawn.get(k)) else dim.get(k, 1.0)
+        row = drawn.get(k)
+        if is_grass_card(row):
+            return grass_card_scale(args.grass_brightness)
+        if tree_active and is_tree_foliage(row):
+            if args.tree_albedo > 0.0:
+                return tree_foliage_scale(
+                    lums.get(k), args.tree_brightness, args.tree_albedo
+                )
+            return dim.get(k, 1.0) * float(args.tree_brightness)
+        return dim.get(k, 1.0)
 
     # The copies are independent and each is one long texconv run (-keepcoverage
     # rebuilds every mip), so they are made side by side first. The loop below
@@ -1892,8 +2016,10 @@ def main():
         if key not in made:
             made[key] = copies[key]
             if scale != 1.0:
-                print("   %-18s %s texture x%.2f" % (
-                    k[:18], "grass card" if k not in dim else "bright cut-out", scale))
+                kind = ("grass card" if is_grass_card(drawn.get(k))
+                        else "tree foliage" if (tree_active and is_tree_foliage(drawn.get(k)))
+                        else "bright cut-out")
+                print("   %-18s %s texture x%.2f" % (k[:18], kind, scale))
         data["alpha_ref"][k] = CUTOUT_REF
         if made[key]:
             data["cutout_tex"][k] = made[key]
@@ -2014,6 +2140,148 @@ def main():
     if green_ground_adjusted:
         print("green two-stage lawns capped to ground_albedo=%g: %d material(s)"
               % (args.ground_albedo, green_ground_adjusted))
+
+    # Optional tarmac road surface brightening (road_albedo floor and/or
+    # road_brightness multiplier). Disabled at defaults (1.0 / 0.0) so default
+    # output is untouched.
+    data["road_tex"] = {}
+    if abs(args.road_brightness - 1.0) >= 1e-4 or args.road_albedo > 0.0:
+        road_copies = {}
+        road_adjusted = 0
+        for nm, m in sorted(drawn.items()):
+            if not is_road_tarmac(m):
+                continue
+            ts = two_stage.get(nm)
+            if ts and ts.get("base"):
+                path = os.path.join(tex_dir, ts["base"])
+                sz = dds_size(path)
+                img = to_rgba(path, tmp, sz[0], sz[1]) if sz else None
+                if img is None:
+                    continue
+                eff_lum = float(img[:, :, :3].mean()) * 255.0
+                det_name = ts.get("detail")
+                det_path = os.path.join(tex_dir, det_name) if det_name else None
+                if det_path and os.path.exists(det_path):
+                    dsz = dds_size(det_path)
+                    dimg = (to_rgba(det_path, tmp, min(dsz[0], 256), min(dsz[1], 256))
+                            if dsz else None)
+                    if dimg is not None:
+                        eff_lum *= max(2.0 * float(dimg[:, :, :3].mean()), 0.1)
+                scale = road_tarmac_scale(
+                    eff_lum, args.road_brightness, args.road_albedo
+                )
+                if abs(scale - 1.0) < 1e-4:
+                    continue
+                alpha = img[:, :, 3] if float(img[:, :, 3].std()) > 0.01 else None
+                if write_dds(os.path.splitext(ts["base"])[0],
+                             np.clip(img[:, :, :3] * scale, 0.0, 1.0), alpha,
+                             tex_dir, tmp, args.texconv):
+                    road_adjusted += 1
+                    print("   %-24s tarmac base x%.2f (eff albedo %.1f)"
+                          % (nm[:24], scale, eff_lum))
+            elif nm in baked:
+                path = os.path.join(tex_dir, baked[nm])
+                sz = dds_size(path)
+                img = to_rgba(path, tmp, sz[0], sz[1]) if sz else None
+                if img is None:
+                    continue
+                eff_lum = float(img[:, :, :3].mean()) * 255.0
+                scale = road_tarmac_scale(
+                    eff_lum, args.road_brightness, args.road_albedo
+                )
+                if abs(scale - 1.0) < 1e-4:
+                    continue
+                alpha = img[:, :, 3] if float(img[:, :, 3].std()) > 0.01 else None
+                if write_dds(os.path.splitext(baked[nm])[0],
+                             np.clip(img[:, :, :3] * scale, 0.0, 1.0), alpha,
+                             tex_dir, tmp, args.texconv):
+                    road_adjusted += 1
+                    print("   %-24s tarmac baked x%.2f (albedo %.1f)"
+                          % (nm[:24], scale, eff_lum))
+            else:
+                if nm in hard or nm in data["alpha_tex"]:
+                    continue
+                tx = m["textures"].get("txDiffuse")
+                disk = files.get(tx, tx) if tx else None
+                if not disk or disk.lower() in ("_white.dds", "_invisible.dds"):
+                    continue
+                path = os.path.join(tex_dir, disk)
+                if not os.path.exists(path):
+                    continue
+                sz = dds_size(path)
+                img = to_rgba(path, tmp, sz[0], sz[1]) if sz else None
+                if img is None:
+                    continue
+                eff_lum = float(img[:, :, :3].mean()) * 255.0
+                scale = road_tarmac_scale(
+                    eff_lum, args.road_brightness, args.road_albedo
+                )
+                if abs(scale - 1.0) < 1e-4:
+                    continue
+                key = (disk, int(round(scale * 100)))
+                if key not in road_copies:
+                    alpha = (img[:, :, 3] if float(img[:, :, 3].std()) > 0.01
+                             or float(img[:, :, 3].mean()) < 0.99 else None)
+                    stem = fit_tex_stem(
+                        os.path.splitext(disk)[0], "_r%03d" % key[1]
+                    )
+                    road_copies[key] = write_dds(
+                        stem, np.clip(img[:, :, :3] * scale, 0.0, 1.0), alpha,
+                        tex_dir, tmp, args.texconv,
+                    )
+                if road_copies[key]:
+                    data["road_tex"][nm] = road_copies[key]
+                    road_adjusted += 1
+                    print("   %-24s tarmac texture x%.2f (albedo %.1f)"
+                          % (nm[:24], scale, eff_lum))
+        if road_adjusted:
+            print("tarmac road textures adjusted: %d material(s) "
+                  "(road_brightness=%g, road_albedo=%g)"
+                  % (road_adjusted, args.road_brightness, args.road_albedo))
+
+    # Optional tree/bush foliage scaling for any non-cutout tree materials
+    # (cutout trees are already scaled in coverage_copy above).
+    data["tree_tex"] = {}
+    if tree_active:
+        tree_copies = {}
+        tree_adjusted = 0
+        for nm, m in sorted(drawn.items()):
+            if nm in hard or nm in data["alpha_tex"] or not is_tree_foliage(m):
+                continue
+            tx = m["textures"].get("txDiffuse")
+            disk = files.get(tx, tx) if tx else None
+            if not disk or disk.lower() in ("_white.dds", "_invisible.dds"):
+                continue
+            path = os.path.join(tex_dir, disk)
+            if not os.path.exists(path):
+                continue
+            scale = tree_foliage_scale(
+                lums.get(nm), args.tree_brightness, args.tree_albedo
+            )
+            if abs(scale - 1.0) < 1e-4:
+                continue
+            key = (disk, int(round(scale * 100)))
+            if key not in tree_copies:
+                sz = dds_size(path)
+                img = to_rgba(path, tmp, sz[0], sz[1]) if sz else None
+                if img is None:
+                    continue
+                alpha = (img[:, :, 3] if float(img[:, :, 3].std()) > 0.01
+                         or float(img[:, :, 3].mean()) < 0.99 else None)
+                stem = fit_tex_stem(
+                    os.path.splitext(disk)[0], "_t%03d" % key[1]
+                )
+                tree_copies[key] = write_dds(
+                    stem, np.clip(img[:, :, :3] * scale, 0.0, 1.0), alpha,
+                    tex_dir, tmp, args.texconv,
+                )
+            if tree_copies.get(key):
+                data["tree_tex"][nm] = tree_copies[key]
+                tree_adjusted += 1
+                print("   %-24s tree texture x%.2f (albedo %s)"
+                      % (nm[:24], scale, lums.get(nm)))
+        if tree_adjusted:
+            print("non-cutout tree textures adjusted: %d material(s)" % tree_adjusted)
     data["no_alpha_test"] = sorted(k for k, v in refs.items() if v is None)
     data["gradients"] = sorted(k for k, v in refs.items() if v == GRADIENT)
     print("alpha tests: %d hard cut-outs at %d, alpha remapped from AC's own "

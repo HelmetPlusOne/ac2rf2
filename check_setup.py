@@ -137,6 +137,8 @@ def check(track_dir=None, layout=None, blender=None, install=None,
           need_blender=True, texture_scale=None, texture_scale_min_size=None,
           road_smoothness=None, mesh_coarsening=None, aiw_narrow_mode=None,
           surface_albedo=None, cutout_albedo=None, ground_albedo=None,
+          road_brightness=None, preserve_road_brightness=None,
+          road_albedo=None, tree_brightness=None, tree_albedo=None,
           grass_brightness=None):
     """Print one line per check; True when nothing is missing."""
     import steam_paths
@@ -150,43 +152,56 @@ def check(track_dir=None, layout=None, blender=None, install=None,
         cfg = None
 
     if cfg is not None:
-        DISABLED_SETTINGS = {
-            "texture_scale": 1.0,
-            "road_smoothness": 0.0,
-            "mesh_coarsening": 0.0,
-        }
+        def _is_default(key, val):
+            default_val = steam_paths.TRACK_CONFIG_DEFAULTS[key]
+            if isinstance(default_val, bool):
+                return bool(val) is default_val
+            if isinstance(default_val, (int, float)) and isinstance(val, (int, float)):
+                return abs(float(val) - float(default_val)) < 1e-9
+            return val == default_val
 
-        def _fmt(key, cli_val):
-            cfg_val = cfg[key]
-            src = cfg.get(key + "_source", "default")
-            val = cfg_val if cli_val is None else cli_val
-            dis = ""
-            if key in DISABLED_SETTINGS:
-                try:
-                    if float(val) == DISABLED_SETTINGS[key]:
-                        dis = " (disabled)"
-                except (ValueError, TypeError):
-                    pass
-            if cli_val is not None and cli_val != cfg_val:
-                return "%s=%s%s [from CLI, %s=%s]" % (key, cli_val, dis, src, cfg_val)
-            tag = "from ini" if src == "ini" else "default"
-            return "%s=%s%s [%s]" % (key, val, dis, tag)
+        def _print_grouped(entries):
+            groups = {"cli": [], "ini": [], "default": []}
+            for key, cli_val in entries:
+                cfg_val = cfg[key]
+                src = cfg.get(key + "_source", "default")
+                if cli_val is not None and cli_val != cfg_val:
+                    val = cli_val
+                    grp = "cli"
+                else:
+                    val = cfg_val if cli_val is None else cli_val
+                    grp = "ini" if src == "ini" else "default"
+                label = " (default)" if _is_default(key, val) else ""
+                groups[grp].append("  %s=%s%s" % (key, steam_paths.format_ini_value(val), label))
+            for grp, heading in (("cli", "(from CLI)"),
+                                 ("ini", "(from INI)"),
+                                 ("default", "(defaults)")):
+                if not groups[grp]:
+                    continue
+                print("            %s" % heading)
+                for line in groups[grp]:
+                    print("            %s" % line)
 
-        summary = ", ".join((
-            _fmt("texture_scale", texture_scale),
-            _fmt("texture_scale_min_size", texture_scale_min_size),
-            _fmt("road_smoothness", road_smoothness),
-            _fmt("mesh_coarsening", mesh_coarsening),
-            _fmt("aiw_narrow_mode", aiw_narrow_mode),
-            _fmt("surface_albedo", surface_albedo),
-            _fmt("cutout_albedo", cutout_albedo),
-            _fmt("ground_albedo", ground_albedo),
-            _fmt("grass_brightness", grass_brightness),
-        ))
         if cfg["exists"]:
-            rep.ok("config         %s (%s)" % (cfg["path"], summary))
+            rep.ok("config         %s" % cfg["path"])
         else:
-            rep.note("config         %s not found (%s)" % (cfg["path"], summary))
+            rep.note("config         %s not found" % cfg["path"])
+        _print_grouped([
+            ("texture_scale", texture_scale),
+            ("texture_scale_min_size", texture_scale_min_size),
+            ("road_smoothness", road_smoothness),
+            ("mesh_coarsening", mesh_coarsening),
+            ("aiw_narrow_mode", aiw_narrow_mode),
+            ("road_brightness", road_brightness),
+            ("preserve_road_brightness", preserve_road_brightness),
+            ("tree_brightness", tree_brightness),
+            ("grass_brightness", grass_brightness),
+            ("surface_albedo", surface_albedo),
+            ("cutout_albedo", cutout_albedo),
+            ("ground_albedo", ground_albedo),
+            ("road_albedo", road_albedo),
+            ("tree_albedo", tree_albedo),
+        ])
 
     v = sys.version_info
     if v < (3, 10):

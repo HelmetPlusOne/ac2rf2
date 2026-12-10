@@ -726,6 +726,8 @@ def main():
     # (bake_layers.albedo_caps); the material figures barely move rF2.
     dim_tex = data.get("dim_tex", {})
     dim_scale = data.get("dim_scale", {})
+    road_tex = data.get("road_tex", {})
+    tree_tex = data.get("tree_tex", {})
     # ksPerPixelAlpha materials with 0 < alpha < 1 carry their scaled opacity in
     # a BC3 texture copy produced by bake_layers.
     alpha_tex = data.get("alpha_tex", {})
@@ -751,6 +753,7 @@ def main():
         # A cut-out samples its own copy, whose mips hold its threshold, and
         # ksPerPixelAlpha / over-bright materials sample their scaled copies.
         diffuse = (cutout_tex.get(name) or alpha_tex.get(name)
+                   or tree_tex.get(name) or road_tex.get(name)
                    or dim_tex.get(name) or diffuse)
         nm = ac_texture(row, "txNormal")
         # A normal map for the detail: AC's own if it ships one, otherwise the

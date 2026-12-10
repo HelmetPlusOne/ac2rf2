@@ -779,6 +779,10 @@ def main():
             shutil.copy2(fallback, os.path.join(lay_dir, layout_dir + ".cam"))
             print("  cameras     placeholder (default.cam)")
 
+    eff_ini = os.path.join(out_dir, steam_paths.INI_NAME)
+    if os.path.isfile(eff_ini):
+        shutil.copy2(eff_ini, os.path.join(stage, steam_paths.INI_NAME))
+
     if args.install:
         dest = os.path.join(args.install, venue_dir)
         try:
