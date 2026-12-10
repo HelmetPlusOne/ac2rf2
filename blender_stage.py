@@ -23,6 +23,7 @@ if HERE not in sys.path:
 from kn5 import KN5  # noqa: E402
 import backdrop  # noqa: E402
 import mesh_coarsen  # noqa: E402
+import track_slice  # noqa: E402
 
 ADDON = "io_rf2_gmt_release"
 
@@ -636,6 +637,19 @@ def main():
         float(args[args.index("--cutout-albedo") + 1]) if "--cutout-albedo" in args else None,
         CUTOUT_ALBEDO,
     )
+    corridor = None
+    if "--corridor" in args:
+        corridor_path = os.path.abspath(args[args.index("--corridor") + 1])
+        with open(corridor_path, "r", encoding="utf-8") as cf:
+            cspec = json.load(cf)
+        corridor = track_slice.prepare_corridor(
+            cspec.get("corridor_pts_ac") or cspec.get("ai_pts_ac") or [],
+            cspec.get("lat_radius", track_slice.DEFAULT_SLICE_RADIUS),
+        )
+    sectors_arg = (
+        os.path.abspath(args[args.index("--sectors") + 1])
+        if "--sectors" in args else None
+    )
     os.makedirs(out_dir, exist_ok=True)
 
     addon_utils.enable(ADDON, default_set=True, persistent=True)
@@ -1097,6 +1111,10 @@ def main():
     coarsen_meshes = 0
     coarsen_before = 0
     coarsen_after = 0
+    clip_kept_meshes = 0
+    clip_dropped_meshes = 0
+    clip_tris_before = 0
+    clip_tris_after = 0
     overlay_row_count = sum(
         1 for r in data["meshes"]
         if mesh_coarsen.is_flat_blended_overlay(r, gradients, cutout, two_stage_used)
@@ -1150,9 +1168,10 @@ def main():
                     done += 1
                     continue
 
-            matrix = AC_TO_RF2 @ world_matrix(node)
+            ac_mat = world_matrix(node)
+            matrix = AC_TO_RF2 @ ac_mat
             has_repairs = bool(row.get("drop_faces") or row.get("flip_faces"))
-            if is_ovl or has_repairs or coarsening > 0.0:
+            if is_ovl or has_repairs or coarsening > 0.0 or corridor is not None:
                 idx = node.indices
                 ntri = node.index_count // 3
                 raw_verts = [tuple(v) for v in node.verts]
@@ -1176,6 +1195,23 @@ def main():
                     if not raw_faces:
                         done += 1
                         continue
+                if corridor is not None:
+                    clip_tris_before += ntri
+                    ac_mat_rows = [
+                        [float(ac_mat[r][c]) for c in range(4)] for r in range(4)
+                    ]
+                    raw_verts, raw_uvs, raw_faces, raw_n = track_slice.clip_mesh_to_corridor(
+                        raw_verts, raw_uvs, raw_faces, raw_n,
+                        ac_mat_rows, corridor,
+                        is_backdrop=bool(row.get("backdrop")),
+                    )
+                    ntri = len(raw_faces)
+                    clip_tris_after += ntri
+                    if not raw_faces:
+                        clip_dropped_meshes += 1
+                        done += 1
+                        continue
+                    clip_kept_meshes += 1
                 c_verts, c_uvs, c_faces, c_norms = raw_verts, raw_uvs, raw_faces, raw_n
                 coarsened = False
                 if coarsening > 0.0:
@@ -1229,7 +1265,7 @@ def main():
                     overlay_merged_layers += 1
                     done += 1
                     continue
-                if has_repairs or coarsened:
+                if has_repairs or coarsened or corridor is not None:
                     parts = list(split_geom(c_verts, c_uvs, c_faces, c_norms))
                 else:
                     parts = list(split_node(node))
@@ -1438,7 +1474,7 @@ def main():
               % (overlay_merged_layers, ovl_exported))
 
     # Timing trigger strips, if make_aiw.py produced them.
-    extras_path = os.path.join(os.path.dirname(map_path), "sectors.json")
+    extras_path = sectors_arg or os.path.join(os.path.dirname(map_path), "sectors.json")
     if os.path.exists(extras_path) and not limit and shard == 0:
         # Timing strips must be crossed but never seen, so they get a fully
         # transparent texture rather than borrowing a visible one.
@@ -1494,8 +1530,86 @@ def main():
             bpy.data.objects.remove(empty, do_unlink=True)
             bpy.data.meshes.remove(mesh_data, do_unlink=True)
 
+        # Open-stage end barrier + invisible wall + optional road finish strip
+        eb_path = os.path.join(os.path.dirname(extras_path), "end_barrier.json")
+        if os.path.isfile(eb_path):
+            with open(eb_path, "r", encoding="utf-8") as ebf:
+                eb_spec = json.load(ebf)
+            vis_geom, wall_geom = track_slice.build_end_barrier_meshes(eb_spec)
+            fin_geom = track_slice.build_end_finish_mesh(eb_spec)
+            helper_jobs = []
+            if vis_geom is not None:
+                bar_tex = os.path.join(tex_dir, track_slice.END_BARRIER_TEXTURE)
+                if not os.path.isfile(bar_tex):
+                    track_slice.write_end_barrier_dds(bar_tex)
+                bar_mat = template_mat.copy()
+                bar_mat.name = "twall_end_barrier"
+                bar_img = image_for(track_slice.END_BARRIER_TEXTURE)
+                bnode = bar_mat.node_tree.nodes.get("sTex0")
+                if bnode is not None and bar_img is not None:
+                    bnode.image = bar_img
+                helper_jobs.append(("end_barrier_vis", vis_geom, bar_mat, False, True, False, 800.0))
+            if wall_geom is not None:
+                wall_mat = trig_mat.copy()
+                wall_mat.name = "cwal_end_barrier"
+                helper_jobs.append(("end_barrier_wall", wall_geom, wall_mat, True, False, True, 0.0))
+            if fin_geom is not None:
+                fin_tex = os.path.join(tex_dir, track_slice.END_FINISH_TEXTURE)
+                if not os.path.isfile(fin_tex):
+                    track_slice.write_end_finish_dds(fin_tex)
+                fin_mat = template_mat.copy()
+                fin_mat.name = "fgan_end_finish"
+                fin_img = image_for(track_slice.END_FINISH_TEXTURE)
+                fnode = fin_mat.node_tree.nodes.get("sTex0")
+                if fnode is not None and fin_img is not None:
+                    fnode.image = fin_img
+                helper_jobs.append(("end_finish_vis", fin_geom, fin_mat, False, True, False, 1000.0))
+            for hname, hgeom, hmat, hphys, hrend, hbar, hlod in helper_jobs:
+                empty, ob = build_mesh(hgeom, YZ_SWAP, hname, hmat, template_empty, template_ob, coll)
+                for o in bpy.data.objects:
+                    o.select_set(False)
+                empty.select_set(True)
+                ob.select_set(True)
+                bpy.context.view_layer.objects.active = empty
+                try:
+                    bpy.ops.export_scene.export_gmt_override(
+                        directory=out_dir + os.sep,
+                        filename=hname + ".gmt",
+                        check_existing=False)
+                    now = set(os.listdir(out_dir))
+                    want = (hname + ".gmt").lower()
+                    match = next((f for f in now if f.lower() == want), None)
+                    new = sorted(now - before)
+                    before = now
+                    if match or new:
+                        rec = {
+                            "mesh": hname, "gmt": match or new[0],
+                            "material": hmat.name,
+                            "physical": hphys, "render": hrend,
+                            "tris": len(hgeom[2]),
+                        }
+                        if hbar:
+                            rec["barrier"] = True
+                        if hlod > 0.0:
+                            rec["lod_out"] = hlod
+                        if shards > 1:
+                            rec["_seq"] = [ovl_seq + 1, len(exported)]
+                        exported.append(rec)
+                        print("open-stage helper %s -> %s" % (hname, match or new[0]))
+                except Exception as exc:
+                    print("!! export %s: %s" % (hname, str(exc)[:120]))
+                mesh_data = ob.data
+                bpy.data.objects.remove(ob, do_unlink=True)
+                bpy.data.objects.remove(empty, do_unlink=True)
+                bpy.data.meshes.remove(mesh_data, do_unlink=True)
+
     with open(os.path.join(out_dir, "exported.json"), "w") as f:
         json.dump(exported, f, indent=1)
+    if corridor is not None:
+        tag = " shard %d/%d" % (shard + 1, shards) if shards > 1 else ""
+        print("corridor clip%s: kept %d/%d meshes, %d -> %d tris (r=%.0fm)"
+              % (tag, clip_kept_meshes, clip_kept_meshes + clip_dropped_meshes,
+                 clip_tris_before, clip_tris_after, corridor["radius"]))
     if coarsening > 0.0 and coarsen_meshes:
         pct = 100.0 * (coarsen_before - coarsen_after) / max(1, coarsen_before)
         tag = " shard %d/%d" % (shard + 1, shards) if shards > 1 else ""

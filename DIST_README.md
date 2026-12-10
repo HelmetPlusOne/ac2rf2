@@ -10,6 +10,7 @@ Converted tracks are automatically packaged into MAS archives and an `.rfcmp` co
 
 ### TBD
 
+- **Track slicing for open & closed tracks (`track_split_distance_km`, `track_split_crop_distance_m`)**: Added `[track] track_split_distance_km` (default `0` disabled; or a distance in km `>= 0.25`; CLI `--track-split-distance-km` / `--track-split-distance` / `--split-distance` / `--slice-length`, plus `--slices <N>` for an explicit part count) and `[track] track_split_crop_distance_m` (default `400` m, minimum `50` m; CLI `--track-split-crop-distance-m` / `--slice-radius`) in `ac2rf2.ini` to slice long AC tracks — both open point-to-point stages and closed circuits — into consecutive point-to-point routes packaged as separate layouts inside a single rFactor 2 venue/RFCMP (`p1_*`, `p2_*` GMTs with shared `Assets/MAPs/`). Wraps corridor/braking runoff cleanly across the start/finish seam on closed circuits, preserves native Part 1 grids/pits while snapping interior cut points to straight stretches and synthesizing on-road grids/pits for subsequent parts, places `xfinish` at the stage finish line with a road-only checkered finish strip on non-last slices, ramps AI speed smoothly down to a stop over ~120 m of paved runoff, and adds a white-red tyre barrier + invisible undrivable wall before the end of the mesh.
 - **Road/tree brightness & albedo options, grouped config output & effective INI export**: Added `[track]` `road_brightness` (`0.1`–`10.0`, default `1.0`), `preserve_road_brightness` (`true` default; bakes excess AC road `ksDiffuse`/`ksAmbient` lift above `1.0` into two-stage `_base.dds`), `road_albedo` (`0`–`255`, default `0`), `tree_brightness` (`0.1`–`3.0`, default `1.0`), and `tree_albedo` (`0`–`255`, default `0`) in `ac2rf2.ini` and CLI; prints each applied setting on its own line grouped by source (`(from CLI)`, `(from INI)`, `(defaults)`) with `(default)` markers; and exports the effective `ac2rf2.ini` into each converted track folder.
 - **Native-pace AIW racing lines, AC track borders, hairpin braking & pole zigzag fixes**: Reads Assetto Corsa `fast_lane.ai` extra `sideLeft`/`sideRight` track-boundary data (validated and clamped against 3D walls) to build smooth centerlines without pit-entry widening swerves, preserves AC's racing line across open kerbs, improves minimum-curvature solver regularization and curvature-based `pathtime`, adds extra narrow-mode zero-runoff hairpin braking (`wp_test_speed`), suppresses centerline zigzags from isolated roadside poles/trees, and prevents wide circuits (`>= 10.5 m`) with a single tight hairpin from falsely activating `aiw_narrow_mode`.
 - **Multi-level timing gate clamping**: Clamps `xfinish`/`xsector1`/`xsector2` gate widths and vertical spans against nearby main-track lanes and upper/lower decks in `make_aiw.py`, and restricts `xfinish` pit-lane widening to same-level pit lanes (`|Δy| <= 2 m`), preventing false sector/lap triggers on overpasses and tight switchbacks.
@@ -117,10 +118,15 @@ mesh_coarsening = 0.0
 surface_albedo = 115
 cutout_albedo = 115
 ground_albedo = 115
+
+# Optional track splitting into consecutive point-to-point stages (0 = disabled).
+track_split_distance_km = 0
+track_split_crop_distance_m = 400
 ```
 
 CLI options `--texture-scale`, `--texture-scale-min-size`, `--road-smoothness`,
 `--mesh-coarsening`, `--surface-albedo`, `--cutout-albedo`, `--ground-albedo`,
+`--track-split-distance-km`, `--track-split-crop-distance-m`, `--slices`,
 and `--rf2` override these settings on individual runs.
 
 ## rFactor 2 Detection and Required Tools

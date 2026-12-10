@@ -156,13 +156,21 @@ def waypoints(aiw_path):
                 r"wp_pos=\(([-\d.]+),([-\d.]+),([-\d.]+)\)", d)]
 
 
-def build(track_dir, out_path, aiw_path=None, layout=None):
+def build(track_dir, out_path, aiw_path=None, layout=None, max_cam_dist=None):
     root = os.path.join(track_dir, layout) if layout else track_dir
     cams = read_cameras(os.path.join(root, "data"))
     if not cams:
         print("no AC cameras found")
         return 0
     wps = waypoints(aiw_path)
+    if wps and max_cam_dist is not None and float(max_cam_dist) > 0.0:
+        r2 = float(max_cam_dist) ** 2
+        near_cams = [
+            c for c in cams
+            if min((w[0] - c["pos"][0]) ** 2 + (w[2] - c["pos"][2]) ** 2 for w in wps) <= r2
+        ]
+        if near_cams:
+            cams = near_cams
     lap = 0.0
     for i in range(len(wps)):
         a, b = wps[i], wps[(i + 1) % len(wps)]
@@ -203,5 +211,8 @@ if __name__ == "__main__":
     ap.add_argument("out_path")
     ap.add_argument("--aiw", default=None)
     ap.add_argument("--layout", default=None)
+    ap.add_argument("--max-cam-dist", type=float, default=None,
+                    help="keep only cameras within this XZ distance (m) of AIW waypoints")
     args = ap.parse_args()
-    build(args.track_dir, args.out_path, args.aiw, args.layout)
+    build(args.track_dir, args.out_path, args.aiw, args.layout,
+          max_cam_dist=args.max_cam_dist)

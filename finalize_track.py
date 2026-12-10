@@ -65,6 +65,8 @@ def is_barrier_row(row):
     """
     if not row.get("physical") or row.get("timing"):
         return False
+    if row.get("barrier"):
+        return True
     meta = row.get("_meta") or {}
     rf2_mat = (meta.get("rf2_material") or "").lower()
     if rf2_mat.startswith(BARRIER_MAT_PREFIXES):
@@ -177,7 +179,7 @@ GDB = r"""{layout_dir}
   GarageDepth = 3.5
   PitlaneBoundary = 1
   NumStartingLights = 2
-  RaceLaps = 10
+  RaceLaps = {race_laps}
 
   // Sun high overhead. Change these to move the sun.
   TestDayStart = {hour}
@@ -534,6 +536,30 @@ def main():
                     help="AC track map or UI preview image for menu/loading screens")
     ap.add_argument("--texconv", default="texconv.exe",
                     help="path to texconv.exe for converting menu images")
+    ap.add_argument("--layout-id", default=None,
+                    help="override rF2 layout folder/file stem (used for multi-slice layouts)")
+    ap.add_argument("--venue-name", default=None,
+                    help="override TrackName/EventName in .gdb (used for multi-slice layouts)")
+    ap.add_argument("--venue-dir", default=None,
+                    help="override Locations/<venue_dir> folder name")
+    ap.add_argument("--gmt-prefix", default="",
+                    help="optional filename prefix for staged GMTs in Assets/GMTs (e.g. p1_)")
+    ap.add_argument("--gmt-dir", default=None,
+                    help="override source GMT folder containing exported.json")
+    ap.add_argument("--aiw-path", default=None,
+                    help="override source .AIW file path")
+    ap.add_argument("--cam-path", default=None,
+                    help="override source .cam file path")
+    ap.add_argument("--stage-dir", default=None,
+                    help="override staging venue directory")
+    ap.add_argument("--length-km", type=float, default=None,
+                    help="override stage length (km) written to .gdb")
+    ap.add_argument("--no-clean-stage", action="store_true",
+                    help="preserve existing staged files when adding another layout to the same venue")
+    ap.add_argument("--skip-maps", action="store_true",
+                    help="skip copying textures into Assets/MAPs (already staged by an earlier layout)")
+    ap.add_argument("--end-barrier-path", default=None,
+                    help="optional end_barrier.json for open-stage length/1-lap detection")
     args = ap.parse_args()
 
     import steam_paths
@@ -556,11 +582,13 @@ def main():
 
     out_dir = os.path.abspath(args.out_dir)
     venue = os.path.basename(out_dir)
-    layout = venue
-    venue_dir = venue_dir_name(venue)
-    layout_dir = venue_dir
-    gmt_dir = os.path.join(out_dir, "gmt")
-    exported = json.load(open(os.path.join(gmt_dir, "exported.json")))
+    layout = args.venue_name or venue
+    venue_dir = args.venue_dir or venue_dir_name(venue)
+    layout_dir = args.layout_id or venue_dir
+    gmt_prefix = args.gmt_prefix or ""
+    gmt_dir = os.path.abspath(args.gmt_dir) if args.gmt_dir else os.path.join(out_dir, "gmt")
+    with open(os.path.join(gmt_dir, "exported.json")) as f:
+        exported = json.load(f)
 
     # Take the draw flags from the mapping rather than the export record, so
     # changing what is drawn does not mean re-exporting every mesh.
@@ -589,30 +617,48 @@ def main():
             else:
                 row["_meta"] = None
 
-    stage = os.path.join(out_dir, "rf2", venue_dir)
-    if os.path.isdir(stage):
+    stage = os.path.abspath(args.stage_dir) if args.stage_dir else os.path.join(out_dir, "rf2", venue_dir)
+    if os.path.isdir(stage) and not args.no_clean_stage:
         shutil.rmtree(stage)
     lay_dir = os.path.join(stage, layout_dir)
+    if os.path.isdir(lay_dir) and args.no_clean_stage:
+        shutil.rmtree(lay_dir)
     gmts = os.path.join(stage, "Assets", "GMTs")
     maps = os.path.join(stage, "Assets", "MAPs")
     for d in (lay_dir, gmts, maps, os.path.join(stage, "Assets", "Materials")):
-        os.makedirs(d)
+        os.makedirs(d, exist_ok=True)
 
     # put the static reflection probe on the track, using the first waypoint
     cx = cy = cz = 0.0
-    aiw_src = os.path.join(out_dir, venue + ".AIW")
+    aiw_src = os.path.abspath(args.aiw_path) if args.aiw_path else os.path.join(out_dir, venue + ".AIW")
     if os.path.exists(aiw_src):
-        m = re.search(r"wp_pos=\(([-\d.]+),([-\d.]+),([-\d.]+)\)",
-                      open(aiw_src, encoding="utf-8", errors="replace").read())
+        with open(aiw_src, encoding="utf-8", errors="replace") as af:
+            aiw_txt = af.read()
+        m = re.search(r"wp_pos=\(([-\d.]+),([-\d.]+),([-\d.]+)\)", aiw_txt)
         if m:
             cx, cy, cz = (float(v) for v in m.groups())
             cy += 5.0
+    else:
+        aiw_txt = ""
 
-    lap_km = 0.0
-    if os.path.exists(aiw_src):
-        import re as _re
-        m = _re.search(r"lap_length=([\d.]+)",
-                       open(aiw_src, encoding="utf-8", errors="replace").read())
+    barrier_json = (
+        os.path.abspath(args.end_barrier_path)
+        if args.end_barrier_path
+        else os.path.join(os.path.dirname(aiw_src), "end_barrier.json")
+    )
+    is_open_stage = (not args.minimal) and os.path.isfile(barrier_json)
+
+    lap_km = float(args.length_km) if args.length_km is not None else 0.0
+    if is_open_stage:
+        try:
+            with open(barrier_json, "r", encoding="utf-8") as ebf:
+                eb_meta = json.load(ebf)
+            if float(eb_meta.get("s_finish", 0.0)) > 50.0:
+                lap_km = float(eb_meta["s_finish"]) / 1000.0
+        except Exception:
+            pass
+    if lap_km <= 0.0 and aiw_txt:
+        m = re.search(r"lap_length=([\d.]+)", aiw_txt)
         if m:
             lap_km = float(m.group(1)) / 1000.0
 
@@ -626,23 +672,24 @@ def main():
     # them.
     exported.sort(key=lambda r: (bool(r.get("blend")), -float(r.get("radius", 0.0))))
 
-    # Sanitize any non-ASCII GMT filenames (e.g. accented AC node names from
-    # older exports) so MAS2 / rF2 only see pure-ASCII GMT names.
+    # Sanitize any non-ASCII GMT filenames and apply optional per-slice prefix
+    # so MAS2 / rF2 see unique pure-ASCII GMT names across all slices.
     existing_gmts = {r["gmt"].lower() for r in exported}
     gmt_rename_map = {}
     for row in exported:
         src_name = row["gmt"]
-        if not _is_safe_ascii_gmt(src_name):
+        need_rename = bool(gmt_prefix) or not _is_safe_ascii_gmt(src_name)
+        if need_rename:
             src_low = src_name.lower()
             dst = gmt_rename_map.get(src_low)
             if dst is None:
                 base, ext = os.path.splitext(src_name)
                 clean_base = re.sub(r"[^A-Za-z0-9_.-]", "_", base) or "mesh"
                 clean_ext = ext if _is_safe_ascii_gmt(ext) else ".gmt"
-                cand = clean_base + clean_ext
+                cand = gmt_prefix + clean_base + clean_ext
                 idx = 2
-                while cand.lower() in existing_gmts:
-                    cand = "%s_%d%s" % (clean_base, idx, clean_ext)
+                while cand.lower() in existing_gmts and cand.lower() != src_low:
+                    cand = "%s%s_%d%s" % (gmt_prefix, clean_base, idx, clean_ext)
                     idx += 1
                 dst = cand
                 gmt_rename_map[src_low] = dst
@@ -657,7 +704,8 @@ def main():
     used_instances = {"skyboxi", "clouds", "sky", "xpitin", "xpitout"}
     phys = 0
     for row in exported:
-        name = instance_identifier(os.path.splitext(row["gmt"])[0], used_instances)
+        raw_inst = row["mesh"] if row.get("timing") else os.path.splitext(row["gmt"])[0]
+        name = instance_identifier(raw_inst, used_instances)
         coll = "True" if row["physical"] else "False"
         if row["physical"]:
             phys += 1
@@ -695,16 +743,18 @@ def main():
     write(os.path.join(lay_dir, layout_dir + ".gdb"),
           GDB.format(venue=venue, layout=layout, venue_dir=venue_dir,
                      layout_dir=layout_dir, km=lap_km,
-                     mi=lap_km * 0.621371, hour=args.hour))
+                     mi=lap_km * 0.621371, hour=args.hour,
+                     race_laps=1 if is_open_stage else 10))
     menu_images = stage_menu_images(args.preview, lay_dir, layout_dir, args.texconv)
     if menu_images:
         print("  menu images %d (thumbnail and loading screen)" % menu_images)
 
     tdf = os.path.join(out_dir, venue + ".tdf")
-    if os.path.exists(tdf):
-        shutil.copy2(tdf, os.path.join(stage, venue_dir + ".tdf"))
+    stage_tdf = os.path.join(stage, venue_dir + ".tdf")
+    if os.path.exists(tdf) and not (args.no_clean_stage and os.path.isfile(stage_tdf)):
+        shutil.copy2(tdf, stage_tdf)
 
-    aiw = os.path.join(out_dir, venue + ".AIW")
+    aiw = aiw_src
     has_aiw = os.path.exists(aiw)
     if has_aiw:
         shutil.copy2(aiw, os.path.join(lay_dir, layout_dir + ".AIW"))
@@ -746,16 +796,28 @@ def main():
     n_tex = 0
     tex_dir = os.path.join(out_dir, "textures")
     if os.path.isdir(tex_dir):
-        for f in os.listdir(tex_dir):
-            src = os.path.join(tex_dir, f)
-            if not os.path.isfile(src):
-                continue
-            shutil.copy2(src, maps)
-            n_tex += 1
+        if not args.skip_maps:
+            for f in os.listdir(tex_dir):
+                src = os.path.join(tex_dir, f)
+                if not os.path.isfile(src):
+                    continue
+                shutil.copy2(src, maps)
+                n_tex += 1
+        else:
+            # Ensure any helper textures generated by later slices exist in Assets/MAPs
+            for helper_tex in ("end_barrier_rw.dds", "end_finish_chk.dds"):
+                src = os.path.join(tex_dir, helper_tex)
+                dst = os.path.join(maps, helper_tex)
+                if os.path.isfile(src) and not os.path.isfile(dst):
+                    shutil.copy2(src, dst)
+                    n_tex += 1
 
     # Without these three rF2 cannot build sectors or collision, and the track
     # crashes on load. Shipping one without them has happened twice.
-    names = {os.path.splitext(r["gmt"])[0].lower() for r in exported}
+    names = {
+        (r["mesh"] if r.get("timing") else os.path.splitext(r["gmt"])[0]).lower()
+        for r in exported
+    }
     need = {"xfinish", "xsector1", "xsector2"}
     missing = sorted(need - names)
     if missing and not args.minimal:
@@ -769,7 +831,7 @@ def main():
     print("  textures    %d" % n_tex)
     print("  waypoints   %s" % ("yes" if has_aiw else "MISSING"))
 
-    cam = os.path.join(out_dir, venue + ".cam")
+    cam = os.path.abspath(args.cam_path) if args.cam_path else os.path.join(out_dir, venue + ".cam")
     if os.path.exists(cam):
         shutil.copy2(cam, os.path.join(lay_dir, layout_dir + ".cam"))
         print("  cameras     converted from AC")

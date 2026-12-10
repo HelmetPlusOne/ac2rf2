@@ -27,7 +27,7 @@ import steam_paths
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ADDON_NAME = "io_rf2_gmt_release"
-BLENDER_SCRIPTS = ("blender_stage.py", "kn5.py", "backdrop.py", "mesh_coarsen.py")
+BLENDER_SCRIPTS = ("blender_stage.py", "kn5.py", "backdrop.py", "mesh_coarsen.py", "track_slice.py")
 HIDDEN_IMPORTS = (
     "backdrop",
     "bake_layers",
@@ -47,6 +47,7 @@ HIDDEN_IMPORTS = (
     "parallel",
     "road_smooth",
     "steam_paths",
+    "track_slice",
     "track_zip",
     "verify_install",
 )
