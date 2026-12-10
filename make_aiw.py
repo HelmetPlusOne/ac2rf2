@@ -1959,17 +1959,63 @@ def start_grid_path_offsets(wps, starts, wp_meta=None, narrow=False,
     return list(zip(left_arr, right_arr)), anchor
 
 
+def _safe_gate_dims(pos, perp, main_wps, base_lw, base_rw, base_height, base_below,
+                    min_w=1.8, exclude_idx=None, exclude_span=6):
+    """Clamp gate left/right width and vertical span against nearby main-track lanes/decks."""
+    x, y, z = pos
+    px, _py, pz = perp
+    plen = math.hypot(px, pz) or 1.0
+    px, pz = px / plen, pz / plen
+    fx, fz = -pz, px
+    lw, rw = float(base_lw), float(base_rw)
+    n = len(main_wps)
+    for i, (mpos, mhalf) in enumerate(main_wps):
+        if exclude_idx is not None and n > 0:
+            diff = abs(i - exclude_idx)
+            if min(diff, n - diff) <= exclude_span:
+                continue
+        mx, my, mz = mpos
+        dx, dz = mx - x, mz - z
+        if abs(my - y) <= 2.0:
+            along = abs(dx * fx + dz * fz)
+            if along <= 10.0:
+                lat = dx * px + dz * pz
+                avail = abs(lat) - (float(mhalf) + 0.8)
+                if lat < 0.0:
+                    lw = min(lw, max(min_w, avail))
+                else:
+                    rw = min(rw, max(min_w, avail))
+    reach_xz = max(lw, rw) + 3.0
+    height = float(base_height)
+    below = float(base_below)
+    for i, (mpos, _mhalf) in enumerate(main_wps):
+        if exclude_idx is not None and n > 0:
+            diff = abs(i - exclude_idx)
+            if min(diff, n - diff) <= exclude_span:
+                continue
+        mx, my, mz = mpos
+        if math.hypot(mx - x, mz - z) > reach_xz:
+            continue
+        dy = my - y
+        if dy > 1.2:
+            height = min(height, max(1.8, dy - 0.5))
+        elif dy < -1.2:
+            below = min(below, max(0.3, -dy - 0.5))
+    return lw, rw, height, below
+
+
 def write_sector_polys(wps, path, pl=None):
     """Timing trigger planes in rF2 world space.
 
     rF2 looks for double-sided vertical collision planes literally named
     ``xfinish``, ``xsector1`` and ``xsector2`` spanning across the track (and
-    across the adjacent pit lane on ``xfinish``) from below ground up to
-    +15 m so car chassis collision boxes reliably pass through them to count
-    laps and sector times.
+    across the adjacent same-level pit lane on ``xfinish``), clamped laterally
+    and vertically so adjacent lanes or upper/lower decks on multi-level tracks
+    never misfire timing triggers.
     """
     n = len(wps)
     pit_lane = (pl.get("lane") if pl else None) or ()
+    main_pos_half = [((wx, wy, wz), wh) for wx, wy, wz, wh in wps]
     out = []
     for name, idx in (("xfinish", 0),
                       ("xsector1", n // 3),
@@ -1983,7 +2029,9 @@ def write_sector_polys(wps, path, pl=None):
         left_w = max(20.0, half + 10.0)
         right_w = max(20.0, half + 10.0)
         if name == "xfinish" and pit_lane:
-            for lx, _ly, lz, _lyaw in pit_lane:
+            for lx, ly, lz, _lyaw in pit_lane:
+                if abs(ly - y) > 2.0:
+                    continue
                 dx, dz = lx - x, lz - z
                 along = abs(dx * fx + dz * fz)
                 if along <= 30.0:
@@ -1992,8 +2040,12 @@ def write_sector_polys(wps, path, pl=None):
                         left_w = max(left_w, min(60.0, abs(lat) + 12.0))
                     else:
                         right_w = max(right_w, min(60.0, abs(lat) + 12.0))
-        y0 = y - 3.0
-        y1 = y + 15.0
+        left_w, right_w, height, below = _safe_gate_dims(
+            (x, y, z), (px, 0.0, pz), main_pos_half, left_w, right_w, 15.0, 3.0,
+            min_w=max(2.5, half + 1.0), exclude_idx=idx, exclude_span=max(6, n // 30),
+        )
+        y0 = y - below
+        y1 = y + height
         quad = [
             (x - px * left_w, y0, z - pz * left_w),
             (x + px * right_w, y0, z + pz * right_w),

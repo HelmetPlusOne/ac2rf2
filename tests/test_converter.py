@@ -2704,6 +2704,43 @@ class Kn5Tests(unittest.TestCase):
             {"grass_shad": [175.0, 198.0, 106.0]},
         ))
 
+    def test_write_sector_polys_clamps_multilevel_and_adjacent_lanes(self):
+        import json
+        import make_aiw
+
+        # Build a 60-waypoint loop where:
+        # - wp 0 (xfinish) sits at (0, 0, 0) heading +Z, with a parallel return lane
+        #   at x = +10.0, y = 0.0 (half=2.5) and an overpass directly above at y = +5.0.
+        # - pit lane has a point on an upper deck (y = +6.0, x = -25.0) that must be ignored.
+        wps = []
+        for i in range(20):
+            wps.append((0.0, 0.0, float(i * 4.0), 3.0))
+        for i in range(20):
+            # Return lane at x = +10.0 (right side since perp = (-fz, fx) = (-1, 0) -> wait:
+            # heading +Z => fx=0, fz=1 => px=-1, pz=0, so x=+10 is lat=-10 (left_w))
+            wps.append((10.0, 0.0, float((19 - i) * 4.0), 2.5))
+        for i in range(20):
+            # Overpass deck at y = +5.0 crossing over wp 0 (x=0, z=0)
+            wps.append((float((i - 10) * 2.0), 5.0, 0.0, 3.0))
+
+        pl = {"lane": [(-25.0, 6.0, 0.0, 0.0)]}
+        with tempfile.TemporaryDirectory() as tmp:
+            out_json = os.path.join(tmp, "sectors.json")
+            make_aiw.write_sector_polys(wps, out_json, pl=pl)
+            with open(out_json, encoding="utf-8") as f:
+                polys = {p["name"]: p for p in json.load(f)}
+
+        xf = polys["xfinish"]["verts"][:4]
+        ys = [v[1] for v in xf]
+        xs = [v[0] for v in xf]
+        # Overpass at y=+5.0 must clamp top height to <= 4.5 (5.0 - 0.5)
+        self.assertLessEqual(max(ys), 4.5 + 1e-6)
+        self.assertGreaterEqual(max(ys), 1.8 - 1e-6)
+        # Adjacent lane at x=+10.0 (half=2.5) must clamp +X reach to <= 10.0 - 3.3 = 6.7
+        self.assertLessEqual(max(xs), 6.7 + 1e-6)
+        # Upper-deck pit lane at y=+6.0, x=-25.0 must NOT widen xfinish to -37m
+        self.assertGreaterEqual(min(xs), -20.1)
+
 
 if __name__ == "__main__":
     unittest.main()
