@@ -136,7 +136,8 @@ def check_blender(rep, blender, dist_hint=None):
 def check(track_dir=None, layout=None, blender=None, install=None,
           need_blender=True, texture_scale=None, texture_scale_min_size=None,
           road_smoothness=None, mesh_coarsening=None, aiw_narrow_mode=None,
-          surface_albedo=None, cutout_albedo=None, ground_albedo=None):
+          surface_albedo=None, cutout_albedo=None, ground_albedo=None,
+          grass_brightness=None):
     """Print one line per check; True when nothing is missing."""
     import steam_paths
     rep = Report()
@@ -180,6 +181,7 @@ def check(track_dir=None, layout=None, blender=None, install=None,
             _fmt("surface_albedo", surface_albedo),
             _fmt("cutout_albedo", cutout_albedo),
             _fmt("ground_albedo", ground_albedo),
+            _fmt("grass_brightness", grass_brightness),
         ))
         if cfg["exists"]:
             rep.ok("config         %s (%s)" % (cfg["path"], summary))

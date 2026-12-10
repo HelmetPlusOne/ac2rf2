@@ -135,6 +135,23 @@ ROAD_LIFT = 157.3 / 143.0
 DRAW_RANGE = 13000.0
 GRASS_CARD_DIM = 0.25
 GRASS_GROUND_DIM = 0.30
+
+
+def track_has_dimmed_grass_ground(meshes, albedo_rgb):
+    """Return True when at least one rendered material gets GRASS_GROUND_DIM.
+
+    GRASS_CARD_DIM (0.25x) was calibrated to match GRASS_GROUND_DIM (0.30x) on
+    tracks whose lawns are darkened for CSP GrassFX. When no green ground on
+    the track is dimmed by GrassFX, applying GRASS_CARD_DIM alone leaves dark
+    grass cards sitting on top of full-brightness lawns.
+    """
+    for r in meshes:
+        if not r.get("render", True) or not r.get("grass_fx"):
+            continue
+        rgb = albedo_rgb.get(r["rf2_material"])
+        if rgb and len(rgb) >= 3 and float(rgb[1]) > max(float(rgb[0]), float(rgb[2])):
+            return True
+    return False
 ANCHOR_KD = 0.42
 ANCHOR_KA = 0.35
 
@@ -723,6 +740,7 @@ def main():
 
     materials = {}
     textured = 0
+    has_dimmed_grass_ground = track_has_dimmed_grass_ground(data["meshes"], albedo_rgb)
     for row in data["meshes"]:
         name = row["rf2_material"]
         if name in materials:
@@ -947,7 +965,8 @@ def main():
             float(row.get("ac_normals_up", 0.0)) > 0.5
             or "AT" in (row.get("shader") or "") or row.get("shader") == "ksGrass")
         if native and grass_card:
-            fd, fa = fd * GRASS_CARD_DIM, fa * GRASS_CARD_DIM
+            if has_dimmed_grass_ground:
+                fd, fa = fd * GRASS_CARD_DIM, fa * GRASS_CARD_DIM
         elif native and row.get("grass_fx") and rgb and rgb[1] > max(rgb[0], rgb[2]):
             fd, fa = min(1.0, fd) * GRASS_GROUND_DIM, min(1.0, fa) * GRASS_GROUND_DIM
         fd, fa = min(1.0, fd), min(1.0, fa)

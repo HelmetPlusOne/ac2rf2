@@ -29,6 +29,20 @@ VALID_AIW_NARROW_MODES = ("auto", "on", "off")
 DEFAULT_SURFACE_ALBEDO = 115.0
 DEFAULT_CUTOUT_ALBEDO = 115.0
 DEFAULT_GROUND_ALBEDO = 115.0
+DEFAULT_GRASS_BRIGHTNESS = 1.0
+
+
+def validate_grass_brightness(value):
+    """Validate grass_brightness multiplier in [0.1, 3.0] and return float."""
+    if isinstance(value, bool):
+        raise ValueError("grass_brightness must be between 0.1 and 3.0, got %r" % (value,))
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("grass_brightness must be a number, got %r" % (value,)) from exc
+    if not math.isfinite(num) or not (0.1 <= num <= 3.0):
+        raise ValueError("grass_brightness must be between 0.1 and 3.0, got %r" % (value,))
+    return num
 
 
 def validate_albedo(value, name="albedo"):
@@ -506,6 +520,8 @@ def load_config(base_dir=None):
         "cutout_albedo_source": "default",
         "ground_albedo": DEFAULT_GROUND_ALBEDO,
         "ground_albedo_source": "default",
+        "grass_brightness": DEFAULT_GRASS_BRIGHTNESS,
+        "grass_brightness_source": "default",
         "rf2_dir": None,
         "rf2_dir_source": "default",
     }
@@ -592,6 +608,14 @@ def load_config(base_dir=None):
                 raise ValueError("[track] %s" % exc) from exc
             result[key] = val
             result[key + "_source"] = "ini"
+    if parser.has_option("track", "grass_brightness"):
+        raw = parser.get("track", "grass_brightness").strip()
+        try:
+            val = validate_grass_brightness(raw)
+        except ValueError as exc:
+            raise ValueError("[track] %s" % exc) from exc
+        result["grass_brightness"] = val
+        result["grass_brightness_source"] = "ini"
     if parser.has_section("paths"):
         for opt in ("rf2", "rf2_dir", "rfactor2"):
             if parser.has_option("paths", opt):

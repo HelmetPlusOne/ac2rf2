@@ -285,6 +285,8 @@ def main():
                     help="max sRGB albedo [1..255] for alpha-tested cutouts (default 115; overrides ac2rf2.ini [track] cutout_albedo)")
     ap.add_argument("--ground-albedo", type=float, default=None,
                     help="max sRGB albedo [1..255] for flat track surfaces/lines (default 115; overrides ac2rf2.ini [track] ground_albedo)")
+    ap.add_argument("--grass-brightness", type=float, default=None,
+                    help="grass card texture RGB multiplier in [0.1, 3.0] (1.0 default; overrides ac2rf2.ini [track] grass_brightness)")
     args = ap.parse_args()
     global TOTAL_STEPS
     TOTAL_STEPS = 8 if args.package else 7
@@ -331,6 +333,13 @@ def main():
                 setattr(args, attr, steam_paths.validate_albedo(val, attr))
             except ValueError as exc:
                 raise SystemExit("%s: %s" % (flag, exc))
+    if args.grass_brightness is None:
+        args.grass_brightness = config["grass_brightness"]
+    else:
+        try:
+            args.grass_brightness = steam_paths.validate_grass_brightness(args.grass_brightness)
+        except ValueError as exc:
+            raise SystemExit("--grass-brightness: %s" % exc)
     # Every step is a process of its own that finds the games through
     # steam_paths, which reads these, so they are set before anything imports it.
     if args.rf2:
@@ -372,7 +381,8 @@ def main():
                              aiw_narrow_mode=args.aiw_narrow_mode,
                              surface_albedo=args.surface_albedo,
                              cutout_albedo=args.cutout_albedo,
-                             ground_albedo=args.ground_albedo):
+                             ground_albedo=args.ground_albedo,
+                             grass_brightness=args.grass_brightness):
         raise SystemExit(1)
     print("\nconverting %s" % track)
 
@@ -402,6 +412,7 @@ def main():
                   "--surface-albedo", repr(args.surface_albedo),
                   "--cutout-albedo", repr(args.cutout_albedo),
                   "--ground-albedo", repr(args.ground_albedo),
+                  "--grass-brightness", repr(args.grass_brightness),
                   "--jobs", str(args.jobs)))
 
     step(4, "waypoints, grid and pit lane")

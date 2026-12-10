@@ -2632,6 +2632,78 @@ class Kn5Tests(unittest.TestCase):
             self.assertTrue(np.all((a0 >= 145) & (a0 <= 155)), f"Bad A8L8 alpha0: {a0}")
             self.assertTrue(np.all((a1 >= 145) & (a1 <= 155)), f"Bad A8L8 alpha1: {a1}")
 
+    def test_grass_brightness_and_green_two_stage_ground_cap(self):
+        import ast
+        import bake_layers
+        import steam_paths
+
+        with tempfile.TemporaryDirectory() as root:
+            cfg = steam_paths.load_config(root)
+            self.assertEqual(cfg["grass_brightness"], 1.0)
+            self.assertEqual(cfg["grass_brightness_source"], "default")
+
+            ini = os.path.join(root, steam_paths.INI_NAME)
+            with open(ini, "w", encoding="utf-8") as f:
+                f.write("[track]\ngrass_brightness=1.35\n")
+            cfg = steam_paths.load_config(root)
+            self.assertAlmostEqual(cfg["grass_brightness"], 1.35, places=6)
+            self.assertEqual(cfg["grass_brightness_source"], "ini")
+
+            for bad in ("0", "0.05", "3.5", "nan", "abc"):
+                with open(ini, "w", encoding="utf-8") as f:
+                    f.write("[track]\ngrass_brightness=%s\n" % bad)
+                with self.assertRaises(ValueError):
+                    steam_paths.load_config(root)
+
+        self.assertAlmostEqual(bake_layers.grass_card_scale(1.0), 0.8, places=5)
+        self.assertAlmostEqual(bake_layers.grass_card_scale(1.25), 1.0, places=5)
+        self.assertAlmostEqual(bake_layers.grass_card_scale(0.5), 0.4, places=5)
+
+        lawn = {
+            "render": True, "two_stage": {"base": "grass_shad_base.dds", "detail": "grass_shad_detail.dds"},
+            "flatness": 0.98, "ac_material": "grass-shad", "rf2_material": "grass_shad",
+            "surface": "GRASS", "track_surface": True, "grass_fx": False,
+        }
+        self.assertTrue(bake_layers.is_green_two_stage_ground(lawn, [175.5, 197.7, 105.7]))
+        self.assertFalse(bake_layers.is_green_two_stage_ground(lawn, [180.0, 165.0, 130.0]))
+        self.assertFalse(bake_layers.is_green_two_stage_ground(dict(lawn, grass_fx=True), [175.5, 197.7, 105.7]))
+        road = dict(lawn, ac_material="ROAD", rf2_material="road_main", surface="ROAD")
+        self.assertFalse(bake_layers.is_green_two_stage_ground(road, [90.0, 95.0, 90.0]))
+        self.assertFalse(bake_layers.is_green_two_stage_ground(dict(lawn, flatness=0.2), [175.5, 197.7, 105.7]))
+
+        self.assertEqual(bake_layers.ground_two_stage_cap_scale(110.0, 115.0), 1.0)
+        self.assertAlmostEqual(bake_layers.ground_two_stage_cap_scale(188.0, 115.0), 0.60, places=5)
+        self.assertAlmostEqual(bake_layers.ground_two_stage_cap_scale(160.0, 140.0), 0.90, places=5)
+        self.assertEqual(bake_layers.ground_two_stage_cap_scale(220.0, 0.0), 1.0)
+
+        bs_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "blender_stage.py",
+        )
+        with open(bs_path, encoding="utf-8") as f:
+            src = f.read()
+        tree = ast.parse(src, bs_path)
+        fn_node = next(
+            n for n in tree.body
+            if isinstance(n, ast.FunctionDef) and n.name == "track_has_dimmed_grass_ground"
+        )
+        ns = {}
+        exec(compile(ast.Module(body=[fn_node], type_ignores=[]), bs_path, "exec"), ns)
+        has_dimmed = ns["track_has_dimmed_grass_ground"]
+
+        self.assertFalse(has_dimmed(
+            [{"render": True, "rf2_material": "grass_shad", "grass_fx": False}],
+            {"grass_shad": [175.0, 198.0, 106.0]},
+        ))
+        self.assertFalse(has_dimmed(
+            [{"render": True, "rf2_material": "sand", "grass_fx": True}],
+            {"sand": [180.0, 165.0, 130.0]},
+        ))
+        self.assertTrue(has_dimmed(
+            [{"render": True, "rf2_material": "grass_shad", "grass_fx": True}],
+            {"grass_shad": [175.0, 198.0, 106.0]},
+        ))
+
 
 if __name__ == "__main__":
     unittest.main()
