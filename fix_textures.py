@@ -214,7 +214,7 @@ def main():
             src = os.path.join(work, os.path.splitext(f)[0] + "." + why.split()[0])
             shutil.copyfile(os.path.join(tex_dir, f), src)
         mip_arg = str(full_levels(tw, th)) if (w > 0 and h > 0) else "0"
-        cmd = [args.texconv, "-f", fmt, "-m", mip_arg, "-sepalpha", "-y", "-ft", "dds"]
+        cmd = [args.texconv, "-xlum", "-f", fmt, "-m", mip_arg, "-sepalpha", "-y", "-ft", "dds"]
         if w > 0 and h > 0 and (w != tw or h != th):
             cmd += ["-w", str(tw), "-h", str(th)]
         cmd += ["-o", work, src]
@@ -232,7 +232,7 @@ def main():
                 gtw, gth = target_dimensions(got[0], got[1], args.scale, args.scale_min_size)
                 if got[0] != gtw or got[1] != gth:
                     r = subprocess.run(
-                        [args.texconv, "-f", fmt, "-m", str(full_levels(gtw, gth)),
+                        [args.texconv, "-xlum", "-f", fmt, "-m", str(full_levels(gtw, gth)),
                          "-sepalpha", "-y", "-ft", "dds",
                          "-w", str(gtw), "-h", str(gth),
                          "-o", work, src],

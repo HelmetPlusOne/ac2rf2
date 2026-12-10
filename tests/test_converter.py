@@ -2586,6 +2586,52 @@ class Kn5Tests(unittest.TestCase):
             self.assertEqual(bs.effective_material_albedo_cap(170.0, 65.0), 170.0)
             self.assertEqual(bs.effective_material_albedo_cap(255.0, 70.0), 255.0)
 
+    def test_fix_textures_expands_a8l8_dds_with_xlum(self):
+        import subprocess
+        import numpy as np
+        import steam_paths
+
+        if not os.path.isfile(steam_paths.TEXCONV):
+            self.skipTest("texconv.exe not found")
+        with tempfile.TemporaryDirectory() as tmp:
+            tex_dir = os.path.join(tmp, "tex")
+            os.makedirs(tex_dir)
+            a8l8_path = os.path.join(tex_dir, "bridge_shadow.dds")
+            hdr = bytearray(128)
+            hdr[0:4] = b"DDS "
+            struct.pack_into("<I", hdr, 4, 124)
+            struct.pack_into("<3I", hdr, 8, 0x1007, 8, 8)
+            struct.pack_into("<I", hdr, 76, 32)
+            struct.pack_into("<I", hdr, 80, 0x20001)  # DDPF_LUMINANCE | DDPF_ALPHAPIXELS
+            struct.pack_into("<I", hdr, 88, 16)       # 16 bpp A8L8
+            struct.pack_into("<4I", hdr, 92, 0x000000FF, 0, 0, 0x0000FF00)
+            pixels = np.zeros((8, 8, 2), dtype=np.uint8)
+            pixels[:, :, 0] = 0    # L = 0 (black)
+            pixels[:, :, 1] = 150  # A = 150 (semi-transparent shadow)
+            with open(a8l8_path, "wb") as f:
+                f.write(hdr + pixels.tobytes())
+
+            fix_py = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "fix_textures.py")
+            r = subprocess.run(
+                [sys.executable, fix_py,
+                 tex_dir, "--texconv", steam_paths.TEXCONV, "--scale", "1.0", "--jobs", "1"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            with open(a8l8_path, "rb") as f:
+                out_raw = f.read()
+            self.assertEqual(out_raw[84:88], b"DXT5")
+            # Verify RGB565 endpoints in top mip (4 blocks) are pure black (0), NOT green!
+            blks = np.frombuffer(out_raw, dtype=np.uint8, offset=128, count=4 * 16).reshape(4, 16)
+            c0 = blks[:, 8:10].view("<u2").reshape(4)
+            c1 = blks[:, 10:12].view("<u2").reshape(4)
+            self.assertTrue(np.all(c0 == 0) and np.all(c1 == 0), f"A8L8 RGB not black: {c0}, {c1}")
+            # Verify DXT5 alpha endpoints preserve ~150
+            a0 = blks[:, 0]
+            a1 = blks[:, 1]
+            self.assertTrue(np.all((a0 >= 145) & (a0 <= 155)), f"Bad A8L8 alpha0: {a0}")
+            self.assertTrue(np.all((a1 >= 145) & (a1 <= 155)), f"Bad A8L8 alpha1: {a1}")
+
 
 if __name__ == "__main__":
     unittest.main()
